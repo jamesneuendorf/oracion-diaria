@@ -5132,6 +5132,7 @@ toneScoreDomId:null,
 antScoreDomId:null,
 tipOpen:false,
 optsOpen:false,
+dockMinimized:false,
 psalmInView:false,
 activePointerId:null,
 spaceHeld:false,
@@ -5796,16 +5797,26 @@ var list=hosts[h].querySelectorAll(sel);
 if(list[idx])list[idx].classList.toggle(cls,Boolean(active));
 }
 }
-function scrollLineIntoComfortZone(lineEl){
-if(!lineEl||typeof lineEl.getBoundingClientRect!=='function')return;
-var rect=lineEl.getBoundingClientRect();
+function scrollElementAboveDock(el,dockEl,isMinimized,forceScroll){
+if(!el||typeof el.getBoundingClientRect!=='function'||typeof window==='undefined')return;
+var rect=el.getBoundingClientRect();
+if(rect.width===0&&rect.height===0)return;
 var vh=window.innerHeight||800;
-var dockH=(els.chantDock&&els.chantDock.offsetHeight)?els.chantDock.offsetHeight:145;
-var anchorY=Math.round(Math.min(vh*0.36,Math.max(120,(vh - dockH)*0.48)));
-if(rect.top<anchorY - 40||rect.top>anchorY + 20){
+var vw=window.innerWidth||1024;
+var isMob=vw<=680;
+var dockVisible=Boolean(dockEl&&dockEl.classList&&dockEl.classList.contains('is-visible'));
+var dockH=dockVisible
+?(isMinimized?Math.max(44,dockEl.offsetHeight||48):Math.max(isMob?170:190,dockEl.offsetHeight||(isMob?230:250)))
+:0;
+var topSafe=isMob?64:84;
+var bottomSafe=Math.max(topSafe + 72,vh - dockH - 14);
+var visibleBand=Math.max(72,bottomSafe - topSafe);
+var anchorY=topSafe + Math.min(isMob?34:76,Math.round(visibleBand*0.22));
+var outOfView=rect.top<topSafe + 4||rect.bottom>bottomSafe;
+if(forceScroll||outOfView){
 var curY=window.scrollY!=null?window.scrollY:(window.pageYOffset||0);
 var targetY=Math.max(0,Math.round(curY + rect.top - anchorY));
-if(Math.abs(targetY - curY)>=14){
+if(Math.abs(targetY - curY)>=12){
 try{
 window.scrollTo({top:targetY,behavior:'smooth'});
 }catch(_){
@@ -5813,6 +5824,12 @@ window.scrollTo(0,targetY);
 }
 }
 }
+}
+function scrollLineIntoComfortZone(lineEl,forceScroll){
+scrollElementAboveDock(lineEl,els.chantDock,Boolean(chantState.dockMinimized),Boolean(forceScroll));
+}
+function scrollHymnLineIntoComfortZone(lineEl,forceScroll){
+scrollElementAboveDock(lineEl,els.hymnDock,Boolean(hmState.dockMinimized),Boolean(forceScroll));
 }
 function updateHalfLineVisuals(){
 var lines=els.psalmSection.querySelectorAll('[data-od-step]');
@@ -6630,15 +6647,18 @@ els.chantDock.innerHTML=
 '<span class="od-chant-tools-sep" aria-hidden="true"></span>' +
 (hasAnt?'<button type="button" class="od-icon-btn' +(antPlayingBtn?' is-playing':'')+(locked?' is-locked':'')+ '" data-od-chant="play-ant" title="' +(antPlayingBtn?'Ant\u00edfona sonando':'Escuchar Ant\u00edfona')+ '" aria-label="' +(antPlayingBtn?'Ant\u00edfona sonando':'Escuchar Ant\u00edfona')+ '"' +(locked?' aria-disabled="true"':'')+ '>' +(antPlayingBtn?'\u25a0':'\u266a')+ '</button>':'')+
 '<button type="button" class="od-icon-btn' +(chantState.optsOpen?' is-active':'')+ '" data-od-chant="toggle-opts" title="Opciones del instrumento" aria-label="Opciones del instrumento">' + slidersSvg + '</button>' +
+'<button type="button" class="od-icon-btn" data-od-chant="minimize" title="Minimizar o mostrar reproductor" aria-label="Minimizar o mostrar reproductor">' +(chantState.dockMinimized?'\u25b4':'\u25be')+ '</button>' +
 '<button type="button" class="od-icon-btn" data-od-chant="close-mode" title="Salir del Modo Instrumento" aria-label="Salir del Modo Instrumento">\u00d7</button>' +
 '</div>' +
 '</div>' +
+'<div class="od-chant-dock-body">' +
 optsTrayHtml +
 tipHtml +
 stageHtml +
 phraseHtml +
 '<div class="od-chant-stage">' +
 '<button type="button" class="' + orbClass + '" data-od-chant="hold-btn" data-cantor-label="' + escapeHtml(getCantorBarText(isDone,isAntStep))+ '" aria-label="' + escapeHtml(getOrbAriaLabel(isDone,isAntStep))+ '"></button>' +
+'</div>' +
 '</div>';
 if(!isAntStep){
 chantState.dockAntBallRig=null;
@@ -6674,8 +6694,13 @@ if(wantPsalm&&wantHymn){
 if(state.activeDockFocus==='hymn')wantPsalm=false;
 else wantHymn=false;
 }
-if(els.chantDock)els.chantDock.classList.toggle('is-visible',wantPsalm);
-root.classList.toggle('has-chant-dock',wantPsalm);
+if(els.chantDock){
+els.chantDock.classList.toggle('is-visible',wantPsalm);
+els.chantDock.classList.toggle('is-minimized',Boolean(chantState.dockMinimized));
+var pMinBtn=els.chantDock.querySelector('[data-od-chant="minimize"]');
+if(pMinBtn)pMinBtn.textContent=chantState.dockMinimized?'\u25b4':'\u25be';
+}
+root.classList.toggle('has-chant-dock',wantPsalm&&!chantState.dockMinimized);
 if(els.hymnDock){
 els.hymnDock.classList.toggle('is-visible',wantHymn);
 els.hymnDock.classList.toggle('is-minimized',Boolean(hmState.dockMinimized));
@@ -6683,6 +6708,13 @@ var minBtn=els.hymnDock.querySelector('[data-od-hmdock="minimize"]');
 if(minBtn)minBtn.textContent=hmState.dockMinimized?'\u25b4':'\u25be';
 }
 root.classList.toggle('has-hymn-dock',wantHymn&&!hmState.dockMinimized);
+var activeDockEl=(wantPsalm&&!chantState.dockMinimized)?els.chantDock:((wantHymn&&!hmState.dockMinimized)?els.hymnDock:null);
+if(activeDockEl){
+var measuredH=activeDockEl.offsetHeight||260;
+root.style.setProperty('--od-active-dock-h',measuredH + 'px');
+}else{
+root.style.removeProperty('--od-active-dock-h');
+}
 syncWakeLock();
 if(!wantPsalm){
 var player=getPianoPlayer();
@@ -8837,7 +8869,7 @@ darkMode:state.surface==='night',
 curPitchOk:curPitchOk
 });
 }
-function syncHmReaderHighlights(){
+function syncHmReaderHighlights(forceScroll){
 if(!els.hymnSection||!state.hymnOpen)return;
 var cards=els.hymnSection.querySelectorAll('[data-sr-stanza-card]');
 for(var ci=0;ci<cards.length;ci++){
@@ -8854,12 +8886,8 @@ var match=(sIdx===hmState.stanzaIdx)&&hmState.phraseIdx>=from&&hmState.phraseIdx
 l.classList.toggle('is-active-line',match);
 if(match)activeLineEl=l;
 }
-if(activeLineEl&&isHmPlaying()&&typeof window!=='undefined'){
-var lRect=activeLineEl.getBoundingClientRect();
-var dockH=(!hmState.dockMinimized&&els.hymnDock&&els.hymnDock.offsetHeight)?els.hymnDock.offsetHeight:60;
-if(lRect.top<70||lRect.bottom>window.innerHeight - dockH - 22){
-window.scrollTo({top:Math.max(0,window.scrollY + lRect.top - 135),behavior:'smooth'});
-}
+if(activeLineEl&&(forceScroll||isHmPlaying())){
+scrollHymnLineIntoComfortZone(activeLineEl,Boolean(forceScroll));
 }
 }
 function syncHmSamplePillUi(st){
@@ -10763,6 +10791,7 @@ if(hmStanzaChip){
 state.activeDockFocus='hymn';
 syncAllDocksVisibility();
 loadHmPhrase(hmState.hymnKey,Number(hmStanzaChip.getAttribute('data-hm-stanza-idx')),0,true);
+setTimeout(function(){syncHmReaderHighlights(true);},35);
 return;
 }
 var hmDockBtn=target.closest('[data-od-hmdock]');
@@ -10774,7 +10803,10 @@ if(hdAct==='hold-btn')return;
 if(hdAct==='autoplay'){
 ev.preventDefault();
 if(hmState.isAutoPlaying||hmState.isCountingIn||hmState.isLoadingSamples)stopHmPlayback(false);
-else startHmPlayback('auto');
+else{
+startHmPlayback('auto');
+setTimeout(function(){syncHmReaderHighlights(true);},40);
+}
 }else if(hdAct==='tempo-down'){
 setHmBpm(getHmCurrentBpm()- 4);
 }else if(hdAct==='tempo-up'){
@@ -10782,10 +10814,12 @@ setHmBpm(getHmCurrentBpm()+ 4);
 }else if(hdAct==='prev-phrase'){
 if(hmState.phraseIdx>0)loadHmPhrase(hmState.hymnKey,hmState.stanzaIdx,hmState.phraseIdx - 1,true);
 else if(hmState.stanzaIdx>0)loadHmPhrase(hmState.hymnKey,hmState.stanzaIdx - 1,999,true);
+setTimeout(function(){syncHmReaderHighlights(true);},35);
 }else if(hdAct==='next-phrase'){
 var hDef=hmState.activeHymnDef;
 if(hmState.phraseIdx + 1<hmActiveList().length)loadHmPhrase(hmState.hymnKey,hmState.stanzaIdx,hmState.phraseIdx + 1,true);
 else if(hDef&&hmState.stanzaIdx + 1<hDef.stanzaNums.length)loadHmPhrase(hmState.hymnKey,hmState.stanzaIdx + 1,0,true);
+setTimeout(function(){syncHmReaderHighlights(true);},35);
 }else if(hdAct==='chords'){
 hmState.includeChords=!hmState.includeChords;
 syncHmAllUi();
@@ -10794,9 +10828,11 @@ hmState.loopPhrase=!hmState.loopPhrase;
 syncHmAllUi();
 }else if(hdAct==='restart'){
 loadHmPhrase(hmState.hymnKey,hmState.stanzaIdx,0,true);
+setTimeout(function(){syncHmReaderHighlights(true);},35);
 }else if(hdAct==='studio'){
 hmState.studioOpen=!hmState.studioOpen;
 syncHmAllUi();
+syncAllDocksVisibility();
 }else if(hdAct==='minimize'){
 hmState.dockMinimized=!hmState.dockMinimized;
 syncAllDocksVisibility();
@@ -10852,6 +10888,7 @@ Number(hmLineEl.getAttribute('data-sr-stanza'))||0,
 Number(hmLineEl.getAttribute('data-sr-from'))||0,
 true
 );
+setTimeout(function(){scrollHymnLineIntoComfortZone(hmLineEl,false);},50);
 return;
 }
 var hmTransSugBtn=target.closest('[data-od-hymn-trans]');
@@ -11064,7 +11101,15 @@ var pLect=resolveDailyLectionary(state.date,state.calendar);
 var pPs=resolveDailyPsalms(state.date,state.office,state.calendar);
 computeDailyHymns(pLect,pPs);
 renderDailySummary(pLect,pPs);
-renderHymnSection();
+renderHymnSection().then(function(){
+if(state.hymnOpen){
+setTimeout(function(){
+syncAllDocksVisibility();
+var firstLine=els.hymnSection&&(els.hymnSection.querySelector('.hm-line.is-active-line')||els.hymnSection.querySelector('.hm-reader-title-row'));
+if(firstLine)scrollHymnLineIntoComfortZone(firstLine,true);
+},80);
+}
+});
 }
 return;
 }
@@ -11119,7 +11164,9 @@ if(player)player.stopScore();
 clearScoreHighlights(chantState.toneScoreDomId);
 chantState.stepIdx=Number(stepTargetEl.getAttribute('data-od-step'))||0;
 chantState.phase='idle';
+chantState.dockMinimized=false;
 renderChantDock();
+setTimeout(function(){scrollLineIntoComfortZone(stepTargetEl,false);},50);
 return;
 }
 var chantActBtn=target.closest('[data-od-chant]');
@@ -11161,6 +11208,11 @@ chantState.optsOpen=!chantState.optsOpen;
 renderChantDock();
 return;
 }
+if(cAct==='minimize'){
+chantState.dockMinimized=!chantState.dockMinimized;
+syncAllDocksVisibility();
+return;
+}
 if(cAct==='cycle-tempo'){
 if(isAntiphonLocked())return;
 var tOrder=['normal','brisk','slow'];
@@ -11189,7 +11241,7 @@ chantState.bellowsAir=1;
 chantState.phase='idle';
 chantState.stepIdx=Math.max(0,Math.min(chantState.stepIdx - 1,chantState.steps.length - 1));
 syncChantDockInPlace();
-scrollLineIntoComfortZone(els.psalmSection.querySelector('[data-od-step="' + chantState.stepIdx + '"]'));
+scrollLineIntoComfortZone(els.psalmSection.querySelector('[data-od-step="' + chantState.stepIdx + '"]'),true);
 }else if(cAct==='next-step'){
 stopAntiphonHold(true);
 resetAntiphonCursor();
@@ -11200,7 +11252,7 @@ chantState.bellowsAir=1;
 chantState.phase='idle';
 chantState.stepIdx=Math.min(Math.max(0,chantState.steps.length - 1),chantState.stepIdx + 1);
 syncChantDockInPlace();
-scrollLineIntoComfortZone(els.psalmSection.querySelector('[data-od-step="' + chantState.stepIdx + '"]'));
+scrollLineIntoComfortZone(els.psalmSection.querySelector('[data-od-step="' + chantState.stepIdx + '"]'),true);
 }else if(cAct==='reset-step'){
 stopAntiphonHold(true);
 resetAntiphonCursor();
@@ -11211,7 +11263,7 @@ chantState.bellowsAir=1;
 chantState.phase='idle';
 chantState.stepIdx=0;
 syncChantDockInPlace();
-scrollLineIntoComfortZone(els.psalmSection.querySelector('[data-od-step="0"]'));
+scrollLineIntoComfortZone(els.psalmSection.querySelector('[data-od-step="0"]'),true);
 }else if(cAct==='toggle-tip'){
 chantState.tipOpen=!chantState.tipOpen;
 renderChantDock();
@@ -11366,6 +11418,7 @@ state.psalmOpen=!state.psalmOpen;
 var pCtrl=getPianoPlayer();
 if(state.psalmOpen){
 state.activeDockFocus='psalm';
+chantState.dockMinimized=false;
 if(pCtrl&&typeof pCtrl.warmupSamples==='function')pCtrl.warmupSamples();
 }else{
 if(pCtrl)pCtrl.stopScore();
@@ -11373,7 +11426,15 @@ stopAntiphonHold(true);
 resetAntiphonCursor();
 chantState.phase='idle';
 }
-renderPsalmSection(resolveDailyPsalms(state.date,state.office,state.calendar));
+renderPsalmSection(resolveDailyPsalms(state.date,state.office,state.calendar)).then(function(){
+if(state.psalmOpen&&state.instrumentMode){
+setTimeout(function(){
+syncAllDocksVisibility();
+var focusEl=els.psalmSection.querySelector('[data-od-step="' + chantState.stepIdx + '"]')||els.psalmSection;
+scrollLineIntoComfortZone(focusEl,true);
+},90);
+}
+});
 }else if(act==='open-picker'){
 state.pickerOpen=true;
 if(!state.psalterIndex){
@@ -11405,9 +11466,21 @@ renderPsalmSection(curPInfo);
 }
 }else if(act==='toggle-hymn'){
 state.hymnOpen=!state.hymnOpen;
-if(state.hymnOpen)state.activeDockFocus='hymn';
-else stopHmPlayback(true);
-renderHymnSection();
+if(state.hymnOpen){
+state.activeDockFocus='hymn';
+hmState.dockMinimized=false;
+}else{
+stopHmPlayback(true);
+}
+renderHymnSection().then(function(){
+if(state.hymnOpen){
+setTimeout(function(){
+syncAllDocksVisibility();
+var firstLine=els.hymnSection&&(els.hymnSection.querySelector('.hm-line.is-active-line')||els.hymnSection.querySelector('.hm-reader-title-row'));
+if(firstLine)scrollHymnLineIntoComfortZone(firstLine,true);
+},90);
+}
+});
 }else if(act==='toggle-catechism'){
 state.catechismOpen=!state.catechismOpen;
 renderDevotionalReadings();
@@ -11579,16 +11652,19 @@ stopHmPlayback(true);
 if(curPlayer&&typeof curPlayer.warmupSamples==='function')curPlayer.warmupSamples();
 }
 root.classList.toggle('is-inst-mode',state.instrumentMode);
-if(state.instrumentMode&&!state.chantTipSeen)chantState.tipOpen=true;
+if(state.instrumentMode)chantState.dockMinimized=false;
+if(state.instrumentMode&&!state.chantTipSeen&&(typeof window==='undefined'||window.innerWidth>680))chantState.tipOpen=true;
 chantState.phase='idle';
 persistPrefs();
-renderPsalmSection(resolveDailyPsalms(state.date,state.office,state.calendar));
+renderPsalmSection(resolveDailyPsalms(state.date,state.office,state.calendar)).then(function(){
 if(state.instrumentMode){
 setTimeout(function(){
+syncAllDocksVisibility();
 var firstEl=els.psalmSection.querySelector('[data-od-step="' + chantState.stepIdx + '"]');
-scrollLineIntoComfortZone(firstEl);
-},60);
+scrollLineIntoComfortZone(firstEl,true);
+},70);
 }
+});
 }else if(act==='toggle-pointing'){
 state.showPointing=!state.showPointing;
 persistPrefs();
