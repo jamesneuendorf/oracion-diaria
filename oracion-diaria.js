@@ -4721,11 +4721,11 @@ adjustPageHeight:true,
 breaks:'none',
 header:'none',
 footer:'none',
-spacingLinear:0.36,
-spacingNonLinear:0.62,
-lyricSize:4.0,
-lyricTopMinMargin:1.6,
-measureMinWidth:22
+spacingLinear:0.42,
+spacingNonLinear:0.65,
+lyricSize:3.6,
+lyricTopMinMargin:1.8,
+measureMinWidth:24
 });
 tk.loadData(xmlStr);
 var pages=[];
@@ -8581,13 +8581,15 @@ function renderHmSinglePhraseSvgString(tk,compiled){
 if(hmPhraseSvgCache.has(compiled.cacheKey))return hmPhraseSvgCache.get(compiled.cacheKey);
 var knownOpts=(typeof tk.getOptions==='function')?tk.getOptions():{};
 var vOpts={
-pageWidth:1140,pageHeight:2400,scale:48,
-pageMarginLeft:12,pageMarginRight:12,pageMarginTop:18,pageMarginBottom:6,
+pageWidth:1240,pageHeight:2400,scale:46,
+pageMarginLeft:10,pageMarginRight:10,pageMarginTop:18,pageMarginBottom:8,
 adjustPageHeight:true,breaks:'none',header:'none',footer:'none',
-lyricSize:4.5,lyricTopMinMargin:1.8,topMarginHarm:1.8,bottomMarginHarm:1.4
+spacingLinear:0.44,spacingNonLinear:0.65,
+lyricSize:3.9,lyricTopMinMargin:1.9,topMarginHarm:1.8,bottomMarginHarm:1.4
 };
 if('minLastJustification' in knownOpts)vOpts.minLastJustification=0;
 if('mNumInterval' in knownOpts)vOpts.mNumInterval=0;
+if('lyricWordSpace' in knownOpts)vOpts.lyricWordSpace=1.6;
 tk.setOptions(vOpts);
 tk.loadData(compiled.xml);
 var svgStr=tk.renderToSVG(1);
@@ -8950,6 +8952,7 @@ hmEls.btnRamp.classList.toggle('is-active',hmState.tempoRamp);
 hmEls.btnChords.classList.toggle('is-active',hmState.includeChords);
 hmEls.btnStudio.classList.toggle('is-active',hmState.studioOpen);
 hmEls.studioDrawer.hidden=!hmState.studioOpen;
+if(els.hymnDock)els.hymnDock.classList.toggle('is-studio-open',Boolean(hmState.studioOpen));
 hmEls.pitchWrap.hidden=!hmState.pitchRibbonOpen;
 hmEls.btnPitchRibbon.classList.toggle('is-active',hmState.pitchRibbonOpen);
 hmEls.btnEcho.classList.toggle('is-active',hmState.echoMode);

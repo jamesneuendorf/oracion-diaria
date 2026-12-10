@@ -1,4 +1,4 @@
-const CACHE_NAME = 'od-hl-v1';
+const CACHE_NAME = 'od-hl-fc013299';
 const SHELL_URLS = [
   './',
   './index.html',
@@ -28,7 +28,11 @@ self.addEventListener('fetch', (ev) => {
       })));
       return;
     }
-    ev.respondWith(caches.match(req).then((hit) => hit || fetch(req)));
+    /* Network-first for HTML/CSS/JS shell so GitHub Pages updates appear immediately on mobile */
+    ev.respondWith(fetch(req).then((r) => {
+      if (r && r.ok) { const cl = r.clone(); caches.open(CACHE_NAME).then((c) => c.put(req, cl)); }
+      return r;
+    }).catch(() => caches.match(req)));
     return;
   }
   if (url.hostname.includes('biblia.com') || url.hostname.includes('bolls.life')) {
