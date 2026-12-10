@@ -8823,36 +8823,7 @@ function hmAudioTimeToPulse(audioTime,bpm){
 return hmState.anchorPulse +(audioTime - hmState.anchorAudioTime)*(bpm / 60);
 }
 function renderHmKaraokeLyricStrip(){
-if(!hmState.compiled||!hmEls.karaokeLine||!hmEls.nextLine)return;
-var audio=getHmAudio();
-var tokens=hmState.compiled.sylTokens||[];
-hmEls.karaokeLine.innerHTML=tokens.map(function(tok,idx){
-var prefix=(idx>0&&!tok.joinPrev)?' ':'';
-var cls='hm-syl';
-if(hmState.activeSylIdx>=0){
-if(idx<hmState.activeSylIdx)cls +=' is-sung';
-else if(idx===hmState.activeSylIdx)cls +=' is-current';
-}
-return prefix + '<span class="' + cls + '">' + escapeHtml(tok.text)+ '</span>';
-}).join('');
-hmActivePhraseDom.sylEls=Array.prototype.slice.call(hmEls.karaokeLine.querySelectorAll('.hm-syl'));
-var h=hmState.activeHymnDef;
-var act=hmActiveList();
-hmEls.nextLine.classList.remove('is-imminent');
-if(h&&hmState.phraseIdx + 1<act.length){
-var nextTxt=h.phrases[act[hmState.phraseIdx + 1]].lines[hmState.stanzaIdx]||'';
-hmEls.nextLine.innerHTML='<span class="hm-next-tag">Siguiente</span><span>' + escapeHtml(nextTxt)+ '</span>';
-}else if(h&&audio&&hmState.stanzaIdx + 1<h.stanzaNums.length){
-var nAct=audio.activeIdxs(h,hmState.stanzaIdx + 1);
-var nextStTxt=h.phrases[nAct[0]].lines[hmState.stanzaIdx + 1]||'';
-hmEls.nextLine.innerHTML='<span class="hm-next-tag">Estrofa ' + escapeHtml(h.stanzaNums[hmState.stanzaIdx + 1])+ '</span><span>' + escapeHtml(nextStTxt)+ '</span>';
-}else{
-hmEls.nextLine.innerHTML='<span class="hm-next-tag">Final</span><span>\u00daltima frase del himno</span>';
-}
-if(hmEls.lyricProgFill){
-var pFrac=hmState.compiled?Math.max(0,Math.min(1,hmState.cursorPulse / Math.max(1,hmState.compiled.totalPulses))):0;
-hmEls.lyricProgFill.style.transform='scaleX(' + pFrac.toFixed(4)+ ')';
-}
+syncHmReaderHighlights(false);
 }
 function syncHmKaraokeSylHighlight(activeSylIdx){
 if(activeSylIdx===hmState.activeSylIdx)return;
@@ -8879,14 +8850,47 @@ cards[ci].classList.toggle('is-active-stanza',Number(cards[ci].getAttribute('dat
 }
 var lines=els.hymnSection.querySelectorAll('[data-sr-from]');
 var activeLineEl=null;
+var activeSinglePhrase=false;
 for(var li=0;li<lines.length;li++){
 var l=lines[li];
+if(l._hmRawText==null)l._hmRawText=l.textContent;
 var sIdx=Number(l.getAttribute('data-sr-stanza'));
 var from=Number(l.getAttribute('data-sr-from'));
 var to=Number(l.getAttribute('data-sr-to'));
 var match=(sIdx===hmState.stanzaIdx)&&hmState.phraseIdx>=from&&hmState.phraseIdx<=to;
 l.classList.toggle('is-active-line',match);
-if(match)activeLineEl=l;
+if(match){
+activeLineEl=l;
+activeSinglePhrase=(from===to);
+}else if(l._hmHasSyls){
+l.textContent=l._hmRawText;
+l._hmHasSyls=false;
+l._hmRenderedKey=null;
+}
+}
+if(activeLineEl&&activeSinglePhrase&&hmState.compiled&&hmState.compiled.sylTokens&&hmState.compiled.sylTokens.length){
+var cKey=hmState.compiled.cacheKey||(hmState.hymnKey + '|' + hmState.stanzaIdx + '|' + hmState.phraseIdx);
+if(activeLineEl._hmRenderedKey!==cKey||!activeLineEl._hmHasSyls){
+var tokens=hmState.compiled.sylTokens;
+activeLineEl.innerHTML=tokens.map(function(tok,idx){
+var prefix=(idx>0&&!tok.joinPrev)?' ':'';
+var cls='hm-syl';
+if(hmState.activeSylIdx>=0){
+if(idx<hmState.activeSylIdx)cls +=' is-sung';
+else if(idx===hmState.activeSylIdx)cls +=' is-current';
+}
+return prefix + '<span class="' + cls + '">' + escapeHtml(tok.text)+ '</span>';
+}).join('');
+activeLineEl._hmHasSyls=true;
+activeLineEl._hmRenderedKey=cKey;
+}
+hmActivePhraseDom.sylEls=Array.prototype.slice.call(activeLineEl.querySelectorAll('.hm-syl'));
+for(var si=0;si<hmActivePhraseDom.sylEls.length;si++){
+hmActivePhraseDom.sylEls[si].classList.toggle('is-sung',hmState.activeSylIdx>=0&&si<hmState.activeSylIdx);
+hmActivePhraseDom.sylEls[si].classList.toggle('is-current',hmState.activeSylIdx>=0&&si===hmState.activeSylIdx);
+}
+}else{
+hmActivePhraseDom.sylEls=[];
 }
 if(activeLineEl&&(forceScroll||isHmPlaying())){
 scrollHymnLineIntoComfortZone(activeLineEl,Boolean(forceScroll));
@@ -8958,8 +8962,7 @@ hmEls.btnPitchRibbon.classList.toggle('is-active',hmState.pitchRibbonOpen);
 hmEls.btnEcho.classList.toggle('is-active',hmState.echoMode);
 hmEls.btnWait.classList.toggle('is-active',hmState.waitMode);
 hmEls.btnToggleMic.textContent=(coach&&coach.isMicActive())?'Micr\u00f3fono activo':'Activar micr\u00f3fono';
-renderHmKaraokeLyricStrip();
-syncHmReaderHighlights();
+syncHmReaderHighlights(false);
 drawHmRibbonNow(false);
 }
 function loadHmPhrase(hymnKey,stanzaIdx,phraseIdx,quickStop){
@@ -9596,11 +9599,6 @@ els.hymnDock.innerHTML=
 '<div class="hm-pitch-ribbon-wrap" data-hm-el="pitchWrap" hidden>' +
 '<canvas class="hm-pitch-canvas" data-hm-el="pitchCanvas"></canvas>' +
 '<div class="hm-pitch-hud"><span data-hm-el="pitchStatus">Gu\u00eda visual de tono</span><button type="button" class="hm-mini-btn" data-hm-el="btnToggleMic" data-od-hmdock="toggle-mic">Activar micr\u00f3fono</button></div>' +
-'</div>' +
-'<div class="hm-lyric-box">' +
-'<div class="hm-karaoke-line" data-hm-el="karaokeLine"></div>' +
-'<div class="hm-lyric-prog" aria-hidden="true"><span class="hm-lyric-prog-fill" data-hm-el="lyricProgFill"></span></div>' +
-'<div class="hm-next-line" data-hm-el="nextLine"></div>' +
 '</div>' +
 '<div class="hm-controls-grid">' +
 '<div class="hm-tempo-box">' +
