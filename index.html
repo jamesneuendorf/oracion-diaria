@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=EB+Garamond:ital,wght@0,400..700;1,400..700&family=Inter:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="oracion-diaria.css?v=b210600e">
+  <link rel="stylesheet" href="oracion-diaria.css?v=28ab4dca">
   <style>body{margin:0;padding:0 0 36px;background:#eae6de;}.od-page-wrap{padding:18px 12px 0;}</style>
 </head>
 <body>
@@ -2246,6 +2246,11 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
   // Motor Sincronizado de Luz Titilante (mismo efecto del Cirio Pascual)
   // --------------------------------------------------------------------------
   var lightRafId = null;
+  var lightHeroInView = true;
+  var lightObsBound = false;
+  var lastLightFrameTs = 0;
+  var lastGlowPx = -10;
+  var cachedLightEls = null;
 
   function prefersReducedMotion() {
     try {
@@ -2268,15 +2273,36 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     return flicker;
   }
 
+  function getLightEls() {
+    if (cachedLightEls && cachedLightEls.hero && cachedLightEls.hero.isConnected !== false) {
+      if (!cachedLightEls.iconHalo || cachedLightEls.iconHalo.isConnected !== false) {
+        return cachedLightEls;
+      }
+    }
+    cachedLightEls = {
+      hero: document.getElementById('od-sqs-hero-header'),
+      roomGlow: document.getElementById('od-candle-room-glow'),
+      roomBloom: document.getElementById('od-candle-room-bloom'),
+      roomShade: document.getElementById('od-candle-room-shade'),
+      iconHalo: document.getElementById('od-icon-candle-halo')
+    };
+    return cachedLightEls;
+  }
+
   function applyLightFrame(flicker) {
-    var hero = document.getElementById('od-sqs-hero-header');
-    var roomGlow = document.getElementById('od-candle-room-glow');
-    var roomBloom = document.getElementById('od-candle-room-bloom');
-    var roomShade = document.getElementById('od-candle-room-shade');
-    var iconHalo = document.getElementById('od-icon-candle-halo');
+    var els = getLightEls();
+    var hero = els.hero;
+    var roomGlow = els.roomGlow;
+    var roomBloom = els.roomBloom;
+    var roomShade = els.roomShade;
+    var iconHalo = els.iconHalo;
 
     if (hero && hero.style && typeof hero.style.setProperty === 'function') {
-      hero.style.setProperty('--od-icon-glow', (9 + 11 * flicker).toFixed(1) + 'px');
+      var glowVal = 9 + 11 * flicker;
+      if (Math.abs(glowVal - lastGlowPx) >= 0.65) {
+        lastGlowPx = glowVal;
+        hero.style.setProperty('--od-icon-glow', glowVal.toFixed(1) + 'px');
+      }
     }
     if (iconHalo && iconHalo.style) {
       iconHalo.style.opacity = (0.56 + 0.44 * flicker).toFixed(3);
@@ -2294,6 +2320,25 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     }
   }
 
+  function bindLightVisibilityObserver() {
+    if (lightObsBound || typeof IntersectionObserver === 'undefined') return;
+    var hero = document.getElementById('od-sqs-hero-header');
+    if (!hero) return;
+    lightObsBound = true;
+    try {
+      var obs = new IntersectionObserver(function (entries) {
+        if (!entries || !entries[0]) return;
+        lightHeroInView = Boolean(entries[0].isIntersecting);
+        if (lightHeroInView && (typeof document === 'undefined' || !document.hidden)) {
+          startLightLoop();
+        } else {
+          stopLightLoop();
+        }
+      }, { threshold: 0.01 });
+      obs.observe(hero);
+    } catch (_) {}
+  }
+
   function stopLightLoop() {
     if (lightRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(lightRafId);
@@ -2302,15 +2347,29 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
   }
 
   function startLightLoop() {
+    cachedLightEls = null;
+    bindLightVisibilityObserver();
     if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
       stopLightLoop();
       applyLightFrame(0.65);
       return;
     }
+    if (!lightHeroInView) {
+      stopLightLoop();
+      return;
+    }
     if (lightRafId !== null) return;
 
     function lightTick(ts) {
-      applyLightFrame(computeFlameState(ts || 0));
+      if (!lightHeroInView) {
+        lightRafId = null;
+        return;
+      }
+      var now = ts || 0;
+      if (!lastLightFrameTs || now - lastLightFrameTs >= 44) {
+        lastLightFrameTs = now;
+        applyLightFrame(computeFlameState(now));
+      }
       lightRafId = requestAnimationFrame(lightTick);
     }
 
@@ -2477,7 +2536,7 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
   <main class="od-page-wrap">
     <div id="oracion-diaria-app" data-base-url="."></div>
   </main>
-  <script src="oracion-diaria.js?v=b210600e" defer></script>
+  <script src="oracion-diaria.js?v=28ab4dca" defer></script>
   <script>if("serviceWorker"in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("./sw.js").catch(function(){});});}</script>
 </body>
 </html>
