@@ -1,4 +1,4 @@
-const CACHE_NAME = 'od-hl-8104bc7b';
+const CACHE_NAME = 'od-hl-3913ee3f';
 const SAMPLE_CACHE = 'lsb-piano-samples-v1';
 const SHELL_URLS = [
   './',
