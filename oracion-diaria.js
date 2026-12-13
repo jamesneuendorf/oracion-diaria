@@ -1789,6 +1789,9 @@ var lyrPtr=0;
 var notes=[];
 var rawHarmonies=[];
 var openTieRec=null;
+var satbNotesRaw=[];
+var hasComposedSATB=false;
+var openSatbTies={};
 measures.forEach(function(m,mIdx){
 var mOrigFifths=(m.fifths!==undefined)?m.fifths:curOrigFifths;
 var mFifths=tSemi?transposeFifths(mOrigFifths,tSemi):mOrigFifths;
@@ -1811,6 +1814,27 @@ var origBarAlter=Object.assign({},origKmap);
 var transBarAlter=Object.assign({},transKmap);
 var barPulseCursor=0;
 var isPickupBar=Boolean(m.implicit&&mIdx===0);
+var mStartPulse=cursorPulses;
+if(Array.isArray(m.satb)){
+hasComposedSATB=true;
+m.satb.forEach(function(sv){
+var vName=sv[0]===0?'bass':(sv[0]===1?'tenor':'alto');
+var sPulse=mStartPulse + sv[1]*mPulseScale;
+var dPulses=sv[2]*mPulseScale;
+var midi=sv[3]+ tSemi;
+var tieMask=sv[4]||0;
+var isTieStart=Boolean(tieMask&1);
+var isTieStop=Boolean(tieMask&2);
+if(isTieStop&&openSatbTies[vName]&&openSatbTies[vName].midi===midi){
+openSatbTies[vName].durPulses +=dPulses;
+if(!isTieStart)openSatbTies[vName]=null;
+}else{
+var recS={voice:vName,seqPulse:sPulse,durPulses:dPulses,midi:midi};
+satbNotesRaw.push(recS);
+openSatbTies[vName]=isTieStart?recS:null;
+}
+});
+}
 xml +='<measure number="' +(mIdx + 1)+ '"' +(m.implicit?' implicit="yes"':'')+ '>';
 if(mIdx===0){
 xml +='<attributes><divisions>12</divisions><key><fifths>' + mFifths + '</fifths></key>';
@@ -1959,7 +1983,64 @@ n.sylTokenIdx=currentOwner;
 });
 var harmonies=solvePhraseSATB(rawHarmonies,notes,cursorPulses,prevPhraseSATB);
 var lastSATB=harmonies.length?harmonies[harmonies.length - 1].cand:prevPhraseSATB;
-var accompEvents=buildPhraseAccompaniment(harmonies,notes,hymnDef);
+var accompEvents;
+if(hasComposedSATB&&satbNotesRaw.length){
+var satbGroups=new Map();
+satbNotesRaw.forEach(function(sn){
+var gKey=Math.round(sn.seqPulse*1000);
+var g=satbGroups.get(gKey);
+if(!g){
+g={seqPulse:sn.seqPulse,voices:[]};
+satbGroups.set(gKey,g);
+}
+g.voices.push({voice:sn.voice,midi:sn.midi,durPulses:sn.durPulses});
+});
+var sortedGroups=Array.from(satbGroups.values()).sort(function(a,b){return a.seqPulse - b.seqPulse;});
+var voiceOrder={bass:0,tenor:1,alto:2};
+var nextHIdx=0;
+accompEvents=sortedGroups.map(function(g,gIdx){
+g.voices.sort(function(a,b){return(voiceOrder[a.voice]||0)-(voiceOrder[b.voice]||0);});
+var isChordChange=false;
+var hIdx=Math.max(0,nextHIdx - 1);
+while(nextHIdx<harmonies.length&&harmonies[nextHIdx].seqPulse<=g.seqPulse + 0.04){
+hIdx=harmonies[nextHIdx].harmIdx;
+isChordChange=true;
+nextHIdx++;
+}
+var maxDur=0.25;
+g.voices.forEach(function(v){if(v.durPulses>maxDur)maxDur=v.durPulses;});
+return{
+harmIdx:hIdx,
+seqPulse:g.seqPulse,
+durPulses:maxDur,
+voices:g.voices,
+notes:g.voices.map(function(v){return v.midi;}),
+isChordChange:isChordChange,
+isFinalHarm:gIdx===sortedGroups.length - 1,
+kind:'satb'
+};
+});
+harmonies.forEach(function(h){
+var sounding={};
+satbNotesRaw.forEach(function(sn){
+if(sn.seqPulse<=h.seqPulse + 0.04&&(sn.seqPulse + sn.durPulses)>h.seqPulse + 0.01){
+sounding[sn.voice]=sn.midi;
+}
+});
+if(Number.isFinite(sounding.bass))h.bassMidi=sounding.bass;
+if(Number.isFinite(sounding.tenor))h.tenorMidi=sounding.tenor;
+if(Number.isFinite(sounding.alto))h.altoMidi=sounding.alto;
+var vList=[];
+if(Number.isFinite(h.bassMidi))vList.push(h.bassMidi);
+if(Number.isFinite(h.tenorMidi))vList.push(h.tenorMidi);
+if(Number.isFinite(h.altoMidi))vList.push(h.altoMidi);
+if(Number.isFinite(h.sopranoMidi))vList.push(h.sopranoMidi);
+if(vList.length)h.voices=vList;
+});
+}else{
+accompEvents=buildPhraseAccompaniment(harmonies,notes,hymnDef);
+}
+applyPhraseHumanization(notes,accompEvents,hymnDef,hymnKey,phraseIdx,stanzaIdx);
 var minMidi=127,maxMidi=0;
 notes.forEach(function(n){
 if(n.midi<minMidi)minMidi=n.midi;
@@ -1981,6 +2062,147 @@ minMidi:minMidi,maxMidi:maxMidi
 function midiVelToNorm(midiVel){
 return Math.max(1,Math.min(127,Math.round(midiVel)))/ 127;
 }
+var HYMN_HUMANIZE={
+timingMs:6.0,
+jitterMs:2.0,
+rubatoMs:10.0,
+chordSpreadMs:12.0,
+melodyLeadMs:8.0,
+velocityAmount:8.0,
+lengthPct:5.0
+};
+function hashSeedString(str){
+var h=2166136261>>>0;
+for(var i=0;i<str.length;i++){
+h ^=str.charCodeAt(i);
+h=Math.imul(h,16777619);
+}
+return h>>>0;
+}
+function makeSeededRng(seedInt){
+var s=(seedInt>>>0)||1;
+var next=function(){
+s=(s + 0x6D2B79F5)>>>0;
+var t=Math.imul(s ^(s>>>15),1|s);
+t=(t + Math.imul(t ^(t>>>7),61|t))^ t;
+return((t ^(t>>>14))>>>0)/ 4294967296;
+};
+var gauss=function(mean,sd){
+if(!sd)return mean;
+var u1=Math.max(1e-9,next());
+var u2=next();
+return mean + sd*Math.sqrt(-2*Math.log(u1))*Math.cos(2*Math.PI*u2);
+};
+return{next:next,gauss:gauss};
+}
+function createSmoothCurve(rng,periodBeats,sampleBeats,targetSd){
+var period=Math.max(0.25,periodBeats||4.0);
+if(!sampleBeats.length||targetSd<=0)return function(){return 0;};
+var minB=Infinity,maxB=-Infinity;
+for(var i=0;i<sampleBeats.length;i++){
+if(sampleBeats[i]<minB)minB=sampleBeats[i];
+if(sampleBeats[i]>maxB)maxB=sampleBeats[i];
+}
+var lo=Math.floor(minB / period)- 1;
+var hi=Math.ceil(maxB / period)+ 1;
+var knots={};
+for(var k=lo;k<=hi;k++)knots[k]=rng.gauss(0,1);
+var rawAt=function(beat){
+var x=beat / period;
+var k0=Math.floor(x);
+var frac=x - k0;
+var a=knots[k0]!=null?knots[k0]:0;
+var b=knots[k0 + 1]!=null?knots[k0 + 1]:a;
+var w=0.5 - 0.5*Math.cos(Math.PI*frac);
+return a +(b - a)*w;
+};
+var rawVals=sampleBeats.map(rawAt);
+var mean=rawVals.reduce(function(acc,v){return acc + v;},0)/ rawVals.length;
+var variance=rawVals.reduce(function(acc,v){var d=v - mean;return acc + d*d;},0)/ rawVals.length;
+var sd=Math.sqrt(variance);
+var scale=sd>1e-9?(targetSd / sd):0;
+return function(beat){return scale?(rawAt(beat)- mean)*scale:0;};
+}
+function applyPhraseHumanization(notes,accompEvents,hymnDef,hymnKey,phraseIdx,stanzaIdx){
+var st=HYMN_HUMANIZE;
+var rng=makeSeededRng(hashSeedString(String(hymnKey)+ ':' + phraseIdx + ':' + stanzaIdx));
+var groupMap=new Map();
+var ensureGroup=function(seqPulse,beatInBar,isPickupBar){
+var key=Math.round(seqPulse*1000);
+var g=groupMap.get(key);
+if(!g){
+g={seqPulse:seqPulse,beatInBar:beatInBar||0,isPickupBar:Boolean(isPickupBar),items:[]};
+groupMap.set(key,g);
+}
+return g;
+};
+(notes||[]).forEach(function(n){
+if(n.isTieStop)return;
+ensureGroup(n.seqPulse,n.beatInBar,n.isPickupBar).items.push({kind:'melody',midi:n.midi,ref:n});
+});
+(accompEvents||[]).forEach(function(ev){
+var g=ensureGroup(ev.seqPulse,0,false);
+(ev.voices||[]).forEach(function(v){
+g.items.push({kind:'accomp',midi:v.midi,ref:v});
+});
+});
+var groups=Array.from(groupMap.values()).sort(function(a,b){return a.seqPulse - b.seqPulse;});
+if(!groups.length)return;
+var sampleBeats=groups.map(function(g){return g.seqPulse;});
+var wander=createSmoothCurve(rng,4.0,sampleBeats,st.timingMs*0.5);
+var wanderSlow=createSmoothCurve(rng,16.0,sampleBeats,st.timingMs*0.28);
+var velSwell=createSmoothCurve(rng,8.0,sampleBeats,st.velocityAmount*0.32);
+var nGrp=groups.length;
+var rubatoPhase=rng.next()*Math.PI*2;
+var barPulses=(hymnDef.beats||4)*(4 /(hymnDef.beatType||4))*(hymnDef.pulseScale||1);
+var halfBar=barPulses*0.5;
+var maxShift=Math.min(60,st.timingMs*1.6 + st.rubatoMs*0.8 + st.jitterMs*1.5 + 2.0);
+var lenSd=st.lengthPct / 100;
+var fingerSd=Math.min(1.2,(st.chordSpreadMs + st.melodyLeadMs)*0.08);
+groups.forEach(function(g,gi){
+var pos=nGrp>1?gi /(nGrp - 1):0;
+var arch=-0.35*st.rubatoMs*Math.sin(pos*Math.PI);
+var settle=pos>0.85?st.rubatoMs*((pos - 0.85)/ 0.15):0;
+var drift=0.25*st.rubatoMs*Math.sin(pos*Math.PI*3.0 + rubatoPhase);
+var rubatoMs=arch + settle + drift;
+var anchor=1.0;
+if(!g.isPickupBar){
+if(Math.abs(g.beatInBar)<0.06)anchor=0.55;
+else if(barPulses>=3.5&&Math.abs(g.beatInBar - halfBar)<0.06)anchor=0.75;
+else if(Math.abs(g.beatInBar - Math.round(g.beatInBar))<0.06)anchor=0.85;
+}
+var sharedMs=(wander(g.seqPulse)+ wanderSlow(g.seqPulse))*anchor +
+rng.gauss(0,st.jitterMs)*anchor + rubatoMs;
+var swellVel=velSwell(g.seqPulse);
+var items=g.items;
+var pMin=Infinity,pMax=-Infinity;
+items.forEach(function(it){
+if(it.midi<pMin)pMin=it.midi;
+if(it.midi>pMax)pMax=it.midi;
+});
+var pRange=Math.max(1,pMax - pMin);
+var rawOffsets=items.map(function(it){
+if(items.length<2)return 0;
+var norm=(it.midi - pMin)/ pRange;
+return st.chordSpreadMs*(norm - 0.5)- st.melodyLeadMs*norm;
+});
+var meanOff=rawOffsets.reduce(function(acc,v){return acc + v;},0)/ rawOffsets.length;
+items.forEach(function(it,idx){
+var rollMs=items.length>1
+?(rawOffsets[idx]- meanOff)+ rng.gauss(0,fingerSd)
+:0;
+var clampedShared=Math.max(-maxShift,Math.min(maxShift,sharedMs));
+var clampedTotal=Math.max(-maxShift,Math.min(maxShift,sharedMs + rollMs));
+var durFactor=1.0 + Math.max(-2.5*lenSd,Math.min(2.5*lenSd,rng.gauss(0,lenSd)));
+var velDelta=swellVel + rng.gauss(0,st.velocityAmount*0.25);
+it.ref.humanSharedMs=clampedShared;
+it.ref.humanRollMs=clampedTotal - clampedShared;
+it.ref.humanTotalMs=clampedTotal;
+it.ref.humanDurFactor=durFactor;
+it.ref.humanVelDelta=velDelta;
+});
+});
+}
 function humanizeMelodyNote(n,idx,allNotes,hymnDef){
 var total=Math.max(1,allNotes.length - 1);
 var pos=idx / total;
@@ -1999,23 +2221,31 @@ var phraseShape=arch*3.0 -(idx===allNotes.length - 1?1.5:0.4);
 var prevMidi=idx>0?allNotes[idx - 1].midi:n.midi;
 var contour=Math.max(-4,Math.min(4,n.midi - prevMidi))*0.45;
 var aftertouchBoost=(liveAftertouch - 0.38)*3.2;
-var sopMidiVel=Math.max(90,Math.min(100,Math.round(94.5 + metric + phraseShape + contour + aftertouchBoost)));
-return{velocity:midiVelToNorm(sopMidiVel),midiVel:sopMidiVel,microOffsetSec:0};
+var velDelta=n.humanVelDelta||0;
+var sopMidiVel=Math.max(87,Math.min(104,Math.round(94.5 + metric + phraseShape + contour + aftertouchBoost + velDelta)));
+var offsetMs=engineSettings.timbre==='organ'?(n.humanSharedMs||0):(n.humanTotalMs||0);
+return{
+velocity:midiVelToNorm(sopMidiVel),
+midiVel:sopMidiVel,
+microOffsetSec:offsetMs / 1000,
+durMult:n.humanDurFactor||1.0
+};
 }
-function computeChoraleVoiceVelocity(voice,ev){
+function computeChoraleVoiceVelocity(voice,ev,vObj){
 var atShift=(liveAftertouch - 0.38)*3.0;
 var cadenceLift=ev.isFinalHarm?1.5:0;
+var velDelta=(vObj&&vObj.humanVelDelta)?vObj.humanVelDelta:0;
 if(voice==='bass'){
 var base=ev.kind==='passing-tone'?78:80;
-return midiVelToNorm(Math.max(75,Math.min(85,Math.round(base + cadenceLift + atShift))));
+return midiVelToNorm(Math.max(72,Math.min(88,Math.round(base + cadenceLift + atShift + velDelta))));
 }
 if(voice==='alto'||voice==='tenor'){
 var baseInner=67;
 if(ev.kind==='passing-tone')baseInner=65;
 else if(ev.kind==='suspension-resolve')baseInner=64;
-return midiVelToNorm(Math.max(62,Math.min(72,Math.round(baseInner +(ev.isFinalHarm?1:0)+ atShift))));
+return midiVelToNorm(Math.max(59,Math.min(75,Math.round(baseInner +(ev.isFinalHarm?1:0)+ atShift + velDelta))));
 }
-return midiVelToNorm(Math.max(90,Math.min(100,Math.round(95 + atShift))));
+return midiVelToNorm(Math.max(87,Math.min(104,Math.round(95 + atShift + velDelta))));
 }
 function triggerAccompEvent(ev,baseAudioTime,secPerPulse,opts){
 if(!audioCtx||!ev)return 0;
@@ -2032,11 +2262,14 @@ var pedaled=Boolean(o.pedaled);
 var maxDurSec=0.25;
 voices.forEach(function(v){
 var vPulses=v.durPulses!=null?v.durPulses:(ev.durPulses||1.0);
-var durSec=Math.max(0.18,vPulses*secPerPulse*durMult);
+var vDurFactor=v.humanDurFactor||1.0;
+var durSec=Math.max(0.18,vPulses*secPerPulse*durMult*vDurFactor);
 if(durSec>maxDurSec)maxDurSec=durSec;
-var vel=computeChoraleVoiceVelocity(v.voice,ev);
+var vel=computeChoraleVoiceVelocity(v.voice,ev,v);
 var hand=v.voice==='soprano'?'rh':'lh';
-schedulePianoVoice(v.midi,eventStart,durSec,vel,{
+var offsetMs=(v.humanSharedMs||0)+(engineSettings.timbre==='organ'?0:(v.humanRollMs||0));
+var vStart=Math.max(now + 0.002,eventStart + offsetMs / 1000);
+schedulePianoVoice(v.midi,vStart,durSec,vel,{
 hand:hand,voice:v.voice,pedaled:pedaled,ignoreMix:Boolean(o.ignoreMix)
 });
 });
@@ -9383,9 +9616,9 @@ var n=compiled.notes[idx];
 if(n.seqPulse>horizonPulse)break;
 ptrState.nextNotePtr++;
 var hNote=audio.humanizeMelodyNote(n,idx,compiled.notes,hDef);
-var startAt=Math.max(now + 0.002,originAudioTime + n.seqPulse*secPerPulse);
+var startAt=Math.max(now + 0.002,originAudioTime + n.seqPulse*secPerPulse +(hNote.microOffsetSec||0));
 var touchesEndN=(n.seqPulse + n.playDurPulses)>=compiled.totalPulses - 0.06;
-var playDurSec=Math.max(0.18,n.playDurPulses*secPerPulse*((touchesEndN&&opts.hasFollowingSameStanza)?1.08:0.995));
+var playDurSec=Math.max(0.18,n.playDurPulses*secPerPulse*((touchesEndN&&opts.hasFollowingSameStanza)?1.08:0.995)*(hNote.durMult||1));
 if(!n.isTieStop){
 audio.schedulePianoVoice(n.midi,startAt,playDurSec,hNote.velocity,{
 hand:'rh',voice:'soprano',pedaled:Boolean(touchesEndN&&opts.isStanzaEnd)
