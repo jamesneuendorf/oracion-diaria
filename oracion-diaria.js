@@ -4,11 +4,10 @@ if(typeof window!=='undefined'){
 var PIANO_MULTI_BASE='https://tambien.github.io/Piano/audio/';
 var SALAMANDER_BASE='https://tonejs.github.io/audio/salamander/';
 var SALAMANDER_SAMPLES=[
-[60,'C4'],[66,'Fs4'],[69,'A4'],
-[48,'C3'],[54,'Fs3'],[57,'A3'],
-[72,'C5'],[36,'C2'],[42,'Fs2'],
-[63,'Ds4'],[51,'Ds3'],[75,'Ds5'],
-[39,'Ds2'],[45,'A2'],
+[60,'C4'],[63,'Ds4'],[66,'Fs4'],[69,'A4'],
+[48,'C3'],[51,'Ds3'],[54,'Fs3'],[57,'A3'],
+[72,'C5'],[45,'A2'],[42,'Fs2'],[75,'Ds5'],
+[36,'C2'],[39,'Ds2'],
 [78,'Fs5'],[81,'A5'],[84,'C6']
 ];
 var STEP_SEMITONE={C:0,D:2,E:4,F:5,G:7,A:9,B:11};
@@ -57,14 +56,21 @@ var audioUnlockedOnce=false;
 var dryGain=null;
 var wetGain=null;
 var reverbNode=null;
+var reverbHpFilter=null;
+var sympFilter=null;
+var sympGain=null;
 var compressor=null;
+var limiter=null;
 var sampleProgressListeners=new Set();
 var exprFilter=null;
+var mudTrimFilter=null;
 var warmBodyFilter=null;
+var presenceShelf=null;
 var exprGain=null;
 var melodyBus=null;
 var accompBus=null;
 var noiseBuffer=null;
+var damperNoiseBuffer=null;
 var liveAftertouch=0.38;
 var sampleLoadState='idle';
 var decodePromise=null;
@@ -72,6 +78,8 @@ var rawSampleBytes=new Map();
 var rawFetchInflight=new Map();
 var pianoSoftBuffers=new Map();
 var pianoMedBuffers=new Map();
+var pianoLoudBuffers=new Map();
+var lastPedalCycleTime=-1;
 var activeVoices=new Set();
 var sustainPedalDown=false;
 var midiCC64Value=0;
@@ -173,7 +181,7 @@ accompBus.gain.setTargetAtTime(accT,now,0.045);
 }
 function setEngineSettings(patch){
 if(!patch)return;
-if(patch.timbre!==undefined)engineSettings.timbre=patch.timbre;
+if(patch.timbre!==undefined)engineSettings.timbre='piano';
 if(patch.melodyLevel!==undefined)engineSettings.melodyLevel=Math.max(0,Math.min(1,Number(patch.melodyLevel)));
 if(patch.accompLevel!==undefined)engineSettings.accompLevel=Math.max(0,Math.min(1,Number(patch.accompLevel)));
 if(patch.melodyFade!==undefined)engineSettings.melodyFade=Boolean(patch.melodyFade);
@@ -215,11 +223,11 @@ v.dampAt(t,0.060);
 }
 });
 if(wetGain){
-var baseWet=0.14 + liveAftertouch*0.10;
+var baseWet=0.19 + liveAftertouch*0.08;
 try{wetGain.gain.setTargetAtTime(baseWet,t,0.035);}catch(_){}
 }
 }else if(wetGain){
-var pedalWet=Math.min(0.28,0.14 + liveAftertouch*0.10 + 0.025);
+var pedalWet=Math.min(0.32,0.19 + liveAftertouch*0.08 + 0.025);
 try{wetGain.gain.setTargetAtTime(pedalWet,t,0.045);}catch(_){}
 }
 }
@@ -440,6 +448,99 @@ finish();
 }
 });
 }
+function buildSanctuaryImpulseResponse(ctx){
+var sr=ctx.sampleRate||48000;
+var durSec=2.25;
+var len=Math.floor(sr*durSec);
+var ir=ctx.createBuffer(2,len,sr);
+var s=0x5A17C0DE>>>0;
+var rand=function(){
+s=(s + 0x6D2B79F5)>>>0;
+var t=Math.imul(s ^(s>>>15),1|s);
+t=(t + Math.imul(t ^(t>>>7),61|t))^ t;
+return(((t ^(t>>>14))>>>0)/ 4294967296)*2 - 1;
+};
+var erTaps=[
+[0.011,0.42,-0.55],[0.016,0.38,0.58],[0.022,0.34,-0.40],
+[0.027,0.31,0.48],[0.033,0.27,-0.68],[0.039,0.25,0.62],
+[0.044,0.22,-0.25],[0.049,0.20,0.34],[0.054,0.17,-0.52],
+[0.059,0.15,0.46],[0.064,0.13,-0.30],[0.068,0.11,0.38]
+];
+var preDelay=Math.floor(sr*0.022);
+var decayLow=Math.exp(-6.91 / Math.max(1,sr*2.15));
+var decayHigh=Math.exp(-6.91 / Math.max(1,sr*1.05));
+for(var ch=0;ch<2;ch++){
+var data=ir.getChannelData(ch);
+for(var ti=0;ti<erTaps.length;ti++){
+var tap=erTaps[ti];
+var idx=Math.floor(sr*(tap[0]+(ch===1?0.0014:0)));
+if(idx>=0&&idx<len - 3){
+var panGain=ch===0?(0.5 - tap[2]*0.42):(0.5 + tap[2]*0.42);
+var amp=tap[1]*panGain*0.46;
+data[idx]+=amp;
+data[idx + 1]+=amp*0.48;
+data[idx + 2]+=amp*0.18;
+}
+}
+var lpLow=0,lpHigh=0;
+var envLow=1.0,envHigh=1.0;
+for(var i=preDelay;i<len;i++){
+envLow*=decayLow;
+envHigh*=decayHigh;
+var tTail=(i - preDelay)/ sr;
+var fadeIn=1.0 - Math.exp(-tTail / 0.042);
+var n=rand();
+lpLow=lpLow*0.84 + n*0.16;
+lpHigh=lpHigh*0.42 + n*0.58;
+data[i]+=fadeIn*(lpLow*envLow*0.44 +(lpHigh - lpLow)*envHigh*0.22);
+}
+}
+return ir;
+}
+function playDamperFeltNoise(atTime){
+if(!audioCtx||!damperNoiseBuffer||!exprFilter)return;
+try{
+var now=audioCtx.currentTime;
+var t0=Math.max(now + 0.002,atTime);
+var src=audioCtx.createBufferSource();
+src.buffer=damperNoiseBuffer;
+var lp=audioCtx.createBiquadFilter();
+lp.type='bandpass';
+lp.frequency.setValueAtTime(340,t0);
+lp.Q.value=1.1;
+var g=audioCtx.createGain();
+g.gain.setValueAtTime(0.0001,t0);
+g.gain.linearRampToValueAtTime(0.014,t0 + 0.008);
+g.gain.exponentialRampToValueAtTime(0.0001,t0 + 0.042);
+src.connect(lp);
+lp.connect(g);
+g.connect(exprFilter);
+src.start(t0);
+src.stop(t0 + 0.050);
+}catch(_){}
+}
+function cycleSustainPedal(chordTime){
+if(!audioCtx)return;
+var now=audioCtx.currentTime;
+var effChord=Math.max(now + 0.004,chordTime);
+if(Math.abs(effChord - lastPedalCycleTime)<0.035)return;
+lastPedalCycleTime=effChord;
+var clearAt=effChord + 0.036;
+var dampedAny=false;
+Array.from(activeVoices).forEach(function(v){
+if(v.voice!=='soprano'&&v.startTime<effChord - 0.025&&typeof v.dampAt==='function'){
+v.dampAt(clearAt,v.midi<55?0.145:0.110);
+dampedAny=true;
+}
+});
+if(dampedAny)playDamperFeltNoise(clearAt);
+if(sympGain){
+try{
+sympGain.gain.setTargetAtTime(0.022 + liveAftertouch*0.020,clearAt,0.035);
+sympGain.gain.setTargetAtTime(0.038 + liveAftertouch*0.028,clearAt + 0.045,0.085);
+}catch(_){}
+}
+}
 function ensureAudioContext(){
 var AC=window.AudioContext||window.webkitAudioContext;
 if(!AC)return null;
@@ -469,31 +570,48 @@ try{audioCtx.addEventListener('statechange',onCtxStateChange);}catch(_){}
 audioCtx.onstatechange=onCtxStateChange;
 }
 compressor=audioCtx.createDynamicsCompressor();
-compressor.threshold.value=-12;
+compressor.threshold.value=-8;
 compressor.knee.value=18;
-compressor.ratio.value=3.2;
-compressor.attack.value=0.003;
-compressor.release.value=0.18;
-compressor.connect(masterOutGain);
+compressor.ratio.value=1.75;
+compressor.attack.value=0.028;
+compressor.release.value=0.24;
+limiter=audioCtx.createDynamicsCompressor();
+limiter.threshold.value=-1.5;
+limiter.knee.value=3;
+limiter.ratio.value=12;
+limiter.attack.value=0.002;
+limiter.release.value=0.08;
+compressor.connect(limiter);
+limiter.connect(masterOutGain);
 dryGain=audioCtx.createGain();
-dryGain.gain.value=0.82;
+dryGain.gain.value=0.84;
 dryGain.connect(compressor);
 wetGain=audioCtx.createGain();
-wetGain.gain.value=0.15;
+wetGain.gain.value=0.22;
 wetGain.connect(compressor);
 exprGain=audioCtx.createGain();
-exprGain.gain.value=0.94;
+exprGain.gain.value=0.95;
+mudTrimFilter=audioCtx.createBiquadFilter();
+mudTrimFilter.type='peaking';
+mudTrimFilter.frequency.value=280;
+mudTrimFilter.Q.value=1.05;
+mudTrimFilter.gain.value=-1.6;
 warmBodyFilter=audioCtx.createBiquadFilter();
-warmBodyFilter.type='peaking';
-warmBodyFilter.frequency.value=330;
-warmBodyFilter.Q.value=0.85;
-warmBodyFilter.gain.value=1.6;
+warmBodyFilter.type='lowshelf';
+warmBodyFilter.frequency.value=135;
+warmBodyFilter.gain.value=1.2;
+presenceShelf=audioCtx.createBiquadFilter();
+presenceShelf.type='highshelf';
+presenceShelf.frequency.value=3600;
+presenceShelf.gain.value=1.35;
 exprFilter=audioCtx.createBiquadFilter();
 exprFilter.type='lowpass';
-exprFilter.frequency.value=4100;
-exprFilter.Q.value=0.68;
-exprGain.connect(warmBodyFilter);
-warmBodyFilter.connect(exprFilter);
+exprFilter.frequency.value=11500;
+exprFilter.Q.value=0.55;
+exprGain.connect(mudTrimFilter);
+mudTrimFilter.connect(warmBodyFilter);
+warmBodyFilter.connect(presenceShelf);
+presenceShelf.connect(exprFilter);
 exprFilter.connect(dryGain);
 melodyBus=audioCtx.createGain();
 accompBus=audioCtx.createGain();
@@ -501,27 +619,25 @@ melodyBus.connect(exprGain);
 accompBus.connect(exprGain);
 syncMixBuses(true);
 try{
-var sr=audioCtx.sampleRate;
-var len=Math.floor(sr*1.35);
-var preDelay=Math.floor(sr*0.016);
-var decay=Math.exp(-5.4 / Math.max(1,len - preDelay));
-var ir=audioCtx.createBuffer(2,len,sr);
-for(var ch=0;ch<2;ch++){
-var data=ir.getChannelData(ch);
-var lp=0;
-var env=1.0;
-for(var i=preDelay;i<len;i++){
-env*=decay;
-var raw=(Math.random()*2 - 1)*env;
-lp=lp*0.78 + raw*0.22;
-data[i]=lp*0.52;
-}
-}
+reverbHpFilter=audioCtx.createBiquadFilter();
+reverbHpFilter.type='highpass';
+reverbHpFilter.frequency.value=185;
+reverbHpFilter.Q.value=0.65;
 reverbNode=audioCtx.createConvolver();
-reverbNode.buffer=ir;
+reverbNode.buffer=buildSanctuaryImpulseResponse(audioCtx);
+reverbHpFilter.connect(reverbNode);
 reverbNode.connect(wetGain);
 wetGain._convolver=reverbNode;
-exprFilter.connect(reverbNode);
+exprFilter.connect(reverbHpFilter);
+sympFilter=audioCtx.createBiquadFilter();
+sympFilter.type='bandpass';
+sympFilter.frequency.value=620;
+sympFilter.Q.value=0.72;
+sympGain=audioCtx.createGain();
+sympGain.gain.value=0.032;
+exprFilter.connect(sympFilter);
+sympFilter.connect(sympGain);
+sympGain.connect(reverbNode);
 }catch(_){
 exprFilter.connect(wetGain);
 }
@@ -531,6 +647,15 @@ var nLen=Math.floor(srN*0.025);
 noiseBuffer=audioCtx.createBuffer(1,nLen,srN);
 var d=noiseBuffer.getChannelData(0);
 for(var j=0;j<nLen;j++)d[j]=(Math.random()*2 - 1)*(1 - j / nLen);
+var dLen=Math.floor(srN*0.048);
+damperNoiseBuffer=audioCtx.createBuffer(1,dLen,srN);
+var dd=damperNoiseBuffer.getChannelData(0);
+var dlp=0;
+for(var dj=0;dj<dLen;dj++){
+var dEnv=Math.sin(Math.PI*(dj / dLen));
+dlp=dlp*0.88 +(Math.random()*2 - 1)*0.12;
+dd[dj]=dlp*dEnv;
+}
 }catch(_){}
 }
 return audioCtx;
@@ -540,10 +665,12 @@ var clamped=Math.max(0,Math.min(1,Number(val)||0));
 liveAftertouch=clamped;
 if(audioCtx&&exprFilter&&warmBodyFilter&&exprGain&&wetGain){
 var now=audioCtx.currentTime;
-exprFilter.frequency.setTargetAtTime(2150 + clamped*4700,now,0.042);
-warmBodyFilter.gain.setTargetAtTime(0.9 + clamped*3.1,now,0.045);
-exprGain.gain.setTargetAtTime(0.88 + clamped*0.24,now,0.045);
-wetGain.gain.setTargetAtTime(0.14 + clamped*0.10,now,0.055);
+exprFilter.frequency.setTargetAtTime(7200 + clamped*6300,now,0.045);
+warmBodyFilter.gain.setTargetAtTime(0.9 + clamped*1.3,now,0.045);
+if(presenceShelf)presenceShelf.gain.setTargetAtTime(0.9 + clamped*1.2,now,0.045);
+exprGain.gain.setTargetAtTime(0.90 + clamped*0.16,now,0.045);
+wetGain.gain.setTargetAtTime(0.19 + clamped*0.08,now,0.055);
+if(sympGain)sympGain.gain.setTargetAtTime(0.026 + clamped*0.030,now,0.060);
 activeVoices.forEach(function(v){
 if(typeof v.onAftertouch==='function')v.onAftertouch(clamped,now);
 });
@@ -637,7 +764,7 @@ return p;
 }
 var prefetchStarted=false;
 function prefetchSampleBytes(fullSet){
-var stage1Count=IS_COMPACT_DEVICE?7:9;
+var stage1Count=IS_COMPACT_DEVICE?9:12;
 var list=fullSet?SALAMANDER_SAMPLES:SALAMANDER_SAMPLES.slice(0,stage1Count);
 var tasks=[];
 list.forEach(function(pair){
@@ -645,8 +772,11 @@ var midi=pair[0],note=pair[1];
 if(!pianoMedBuffers.has(midi)){
 tasks.push(fetchUrlBytes('med:' + midi,PIANO_MULTI_BASE + note + 'v10.mp3',SALAMANDER_BASE + note + '.mp3'));
 }
-if(!IS_COMPACT_DEVICE&&!pianoSoftBuffers.has(midi)){
+if(!pianoSoftBuffers.has(midi)&&(fullSet||!IS_COMPACT_DEVICE)){
 tasks.push(fetchUrlBytes('soft:' + midi,PIANO_MULTI_BASE + note + 'v4.mp3',null));
+}
+if(!IS_COMPACT_DEVICE&&fullSet&&!pianoLoudBuffers.has(midi)){
+tasks.push(fetchUrlBytes('loud:' + midi,PIANO_MULTI_BASE + note + 'v12.mp3',null));
 }
 });
 if(!prefetchStarted&&!fullSet){
@@ -728,13 +858,16 @@ notifySampleState();
 });
 }).catch(function(){});
 };
-var buildJobs=function(list,includeSoft){
+var buildJobs=function(list,includeSoft,includeLoud){
 var jobs=[];
 list.forEach(function(pair){
 var midi=pair[0],note=pair[1];
 jobs.push(function(){return decodeItem('med:' + midi,pianoMedBuffers,midi,PIANO_MULTI_BASE + note + 'v10.mp3',SALAMANDER_BASE + note + '.mp3');});
 if(includeSoft){
 jobs.push(function(){return decodeItem('soft:' + midi,pianoSoftBuffers,midi,PIANO_MULTI_BASE + note + 'v4.mp3',null);});
+}
+if(includeLoud){
+jobs.push(function(){return decodeItem('loud:' + midi,pianoLoudBuffers,midi,PIANO_MULTI_BASE + note + 'v12.mp3',null);});
 }
 });
 return jobs;
@@ -769,10 +902,10 @@ setTimeout(step,90);
 }
 setTimeout(step,300);
 };
-var stage1Count=IS_COMPACT_DEVICE?7:9;
+var stage1Count=IS_COMPACT_DEVICE?9:12;
 var stage1List=SALAMANDER_SAMPLES.slice(0,stage1Count);
 var stage2List=SALAMANDER_SAMPLES.slice(stage1Count);
-decodePromise=runPaced(buildJobs(stage1List,false),3).then(function(){
+decodePromise=runPaced(buildJobs(stage1List,false,false),4).then(function(){
 if(okCount>0){
 sampleLoadState='ready';
 }else{
@@ -781,13 +914,15 @@ lastSampleFailMs=Date.now();
 }
 notifySampleState();
 if(okCount>0){
-var bgJobs=buildJobs(stage2List,!IS_COMPACT_DEVICE);
-if(!IS_COMPACT_DEVICE){
+var bgJobs=[];
 stage1List.forEach(function(pair){
 var midi=pair[0],note=pair[1];
 bgJobs.push(function(){return decodeItem('soft:' + midi,pianoSoftBuffers,midi,PIANO_MULTI_BASE + note + 'v4.mp3',null);});
-});
+if(!IS_COMPACT_DEVICE){
+bgJobs.push(function(){return decodeItem('loud:' + midi,pianoLoudBuffers,midi,PIANO_MULTI_BASE + note + 'v12.mp3',null);});
 }
+});
+bgJobs=bgJobs.concat(buildJobs(stage2List,true,!IS_COMPACT_DEVICE));
 runIdleBackground(bgJobs);
 }
 }).finally(function(){
@@ -799,7 +934,7 @@ function ensurePianoReady(timeoutMs){
 var ctx=unlockAudio();
 if(!ctx)return Promise.resolve(null);
 var settleP=ensureAudioRunningAndSettled();
-var needsSamples=engineSettings.timbre!=='organ'&&sampleLoadState!=='ready'&&sampleLoadState!=='offline';
+var needsSamples=sampleLoadState!=='ready'&&sampleLoadState!=='offline';
 if(!needsSamples){
 return settleP.then(function(){return ctx;});
 }
@@ -858,79 +993,62 @@ if(!audioCtx)return false;
 var isReady=sampleLoadState==='ready';
 var softHit=findNearestFrom(pianoSoftBuffers,midi,isReady);
 var medHit=findNearestFrom(pianoMedBuffers,midi,isReady);
-if(!softHit&&!medHit)return false;
+var loudHit=findNearestFrom(pianoLoudBuffers,midi,isReady);
+if(!softHit&&!medHit&&!loudHit)return false;
 startTime=Math.max(audioCtx.currentTime + 0.012,startTime);
 var hand=opts.hand||'rh';
 var voice=opts.voice||(hand==='rh'?'soprano':'bass');
 var pedaled=Boolean(opts.pedaled);
+var velNorm=Math.max(0,Math.min(1,(velocity - 0.30)/ 0.64));
+var hit=null;
+var layerGain=1.0;
+if(velocity<0.57&&softHit&&softHit.dist<=4){
+hit=softHit;
+layerGain=1.22;
+}else if(velocity>=0.85&&loudHit&&loudHit.dist<=4){
+hit=loudHit;
+layerGain=0.88;
+}else if(medHit){
+hit=medHit;
+layerGain=1.0;
+}else{
+hit=softHit||loudHit;
+layerGain=hit===softHit?1.22:0.88;
+}
 var g=audioCtx.createGain();
 var noteFilter=audioCtx.createBiquadFilter();
 noteFilter.type='lowpass';
-var velNorm=Math.max(0,Math.min(1,(velocity - 0.30)/ 0.64));
-var hammerCutoff=Math.min(8200,Math.max(1350,midiToFreq(midi)*(3.6 + velNorm*6.8)));
+var hammerCutoff=Math.min(11200,Math.max(3000,2900 + velNorm*7600 +(midi - 48)*55));
 noteFilter.frequency.setValueAtTime(hammerCutoff,startTime);
-noteFilter.frequency.exponentialRampToValueAtTime(Math.max(900,hammerCutoff*0.52),startTime + Math.max(0.35,durSec));
-var peak=Math.min(0.76,Math.max(0.06,Math.pow(velocity,1.18)*0.74));
-var attackEnd=startTime + 0.007 +(1 - velNorm)*0.006;
+noteFilter.frequency.exponentialRampToValueAtTime(Math.max(2200,hammerCutoff*0.72),startTime + Math.max(0.45,durSec));
+var peak=Math.min(0.76,Math.max(0.05,Math.pow(velocity,1.32)*0.74*layerGain));
+var attackEnd=startTime + 0.006 +(1 - velNorm)*0.007;
 var keyReleaseTime=startTime + Math.max(0.10,durSec);
-var sustainEnd=pedaled?startTime + Math.max(durSec,midi<55?2.6:2.1):keyReleaseTime;
-var sustainLevel=Math.max(0.02,peak*0.80);
-var stopAt=sustainEnd +(pedaled?(midi<55?1.45:1.15):(midi<52?0.24:0.17));
+var sustainEnd=pedaled?startTime + Math.max(durSec,midi<55?2.85:2.30):(keyReleaseTime + 0.04);
+var sustainLevel=Math.max(0.02,peak*0.93);
+var stopAt=sustainEnd +(pedaled?(midi<55?1.55:1.25):(midi<52?0.34:0.24));
 g.gain.setValueAtTime(0.0001,startTime);
 g.gain.linearRampToValueAtTime(peak,attackEnd);
 g.gain.exponentialRampToValueAtTime(sustainLevel,sustainEnd);
 g.gain.exponentialRampToValueAtTime(0.0001,stopAt);
 noteFilter.connect(g);
-var outNode=connectWithPan(g,midi,0.24,voice,opts.ignoreMix);
-var sources=[];
-if(softHit&&medHit&&softHit.dist<=6&&medHit.dist<=6){
-var rawBright=Math.max(0.08,Math.min(0.92,velNorm*velNorm));
-var rawFelt=1.0 - rawBright*0.72;
-var mixNorm=1.0 /(rawBright + rawFelt);
-var brightMix=rawBright*mixNorm;
-var feltMix=rawFelt*mixNorm;
-var sSoft=audioCtx.createBufferSource();
-sSoft.buffer=softHit.buffer;
-sSoft.playbackRate.setValueAtTime(Math.pow(2,(midi - softHit.sampleMidi)/ 12),startTime);
-var softLayerGain=audioCtx.createGain();
-softLayerGain.gain.setValueAtTime(feltMix,startTime);
-sSoft.connect(softLayerGain);
-softLayerGain.connect(noteFilter);
-sSoft.start(startTime);
-sSoft.stop(stopAt + 0.05);
-sources.push(sSoft);
-var sMed=audioCtx.createBufferSource();
-sMed.buffer=medHit.buffer;
-sMed.playbackRate.setValueAtTime(Math.pow(2,(midi - medHit.sampleMidi)/ 12),startTime);
-var medGain=audioCtx.createGain();
-medGain.gain.setValueAtTime(brightMix,startTime);
-sMed.connect(medGain);
-medGain.connect(noteFilter);
-sMed.start(startTime);
-sMed.stop(stopAt + 0.05);
-sources.push(sMed);
-}else{
-var hit=(velNorm<0.45&&softHit)?softHit:(medHit||softHit);
+var outNode=connectWithPan(g,midi,0.36,voice,opts.ignoreMix);
 var src=audioCtx.createBufferSource();
 src.buffer=hit.buffer;
 src.playbackRate.setValueAtTime(Math.pow(2,(midi - hit.sampleMidi)/ 12),startTime);
 src.connect(noteFilter);
 src.start(startTime);
 src.stop(stopAt + 0.05);
-sources.push(src);
-}
+var sources=[src];
 var vObj={
 midi:midi,hand:hand,voice:voice,startTime:startTime,keyReleaseTime:keyReleaseTime,
 onAftertouch:function(atVal,now){
 try{
-if(sources.length>1&&sources[0].detune){
-sources[0].detune.setTargetAtTime((atVal - 0.35)*3.2,now,0.05);
-}
-noteFilter.frequency.setTargetAtTime(Math.min(8500,hammerCutoff*(0.76 + atVal*0.58)),now,0.05);
+noteFilter.frequency.setTargetAtTime(Math.min(12500,hammerCutoff*(0.86 + atVal*0.30)),now,0.05);
 }catch(_){}
 },
 dampAt:function(dampTime,fadeSec){
-var fs=Math.max(0.015,Number(fadeSec)||0.055);
+var fs=Math.max(0.022,Number(fadeSec)||0.095);
 try{
 var now=audioCtx.currentTime;
 var effT=Math.max(now,dampTime);
@@ -944,7 +1062,7 @@ activeVoices.delete(vObj);
 }catch(_){}
 },
 release:function(fadeSec){
-var fs=Math.max(0.015,Number(fadeSec)||0.12);
+var fs=Math.max(0.015,Number(fadeSec)||0.14);
 try{
 var now=audioCtx.currentTime;
 if(startTime>now + 0.004){
@@ -1086,70 +1204,15 @@ endCutoff:function(freq){return Math.max(420,freq*1.75);},
 maxPeak:0.56,velScale:0.46,attackSec:0.008,sustainRatio:0.42,harmonicDecay:true,sustained:false
 });
 }
-function playPipeOrganVoice(midi,startTime,durSec,velocity,opts){
-var voice=opts.voice||'soprano';
-var isBass=voice==='bass';
-var isSop=voice==='soprano';
-var partials=isBass
-?[
-{mult:0.5,detune:-2.0,type:'sine',amp:0.44},
-{mult:1.0,detune:1.5,type:'triangle',amp:0.48},
-{mult:2.0,detune:0.5,type:'sine',amp:0.22}
-]
-:isSop
-?[
-{mult:1.0,detune:-2.2,type:'triangle',amp:0.50},
-{mult:1.0,detune:2.4,type:'sine',amp:0.44},
-{mult:2.0,detune:-1.0,type:'triangle',amp:0.26},
-{mult:3.0,detune:1.2,type:'sine',amp:0.09},
-{mult:4.0,detune:0.0,type:'sine',amp:0.05}
-]
-:[
-{mult:1.0,detune:-1.6,type:'triangle',amp:0.46},
-{mult:1.0,detune:1.8,type:'sine',amp:0.40},
-{mult:2.0,detune:0.6,type:'sine',amp:0.18}
-];
-makeOscVoice(midi,startTime,durSec,velocity,opts,partials,{
-startCutoff:function(freq){return isSop?Math.min(3900,freq*5.2):Math.min(2600,freq*4.0);},
-endCutoff:function(freq){return isSop?Math.min(3900,freq*5.2):Math.min(2600,freq*4.0);},
-maxPeak:isSop?0.38:0.26,
-velScale:isSop?0.34:0.24,
-attackSec:0.022,
-sustainRatio:0.96,
-harmonicDecay:false,
-sustained:true,
-panWidth:0.18
-});
-}
-function playFluteGuideVoice(midi,startTime,durSec,velocity,opts){
-makeOscVoice(midi,startTime,durSec,velocity,opts,[
-{mult:1.0,detune:0.0,type:'triangle',amp:0.68},
-{mult:1.0,detune:2.2,type:'sine',amp:0.34},
-{mult:2.0,detune:-0.6,type:'sine',amp:0.12}
-],{
-startCutoff:function(freq){return Math.min(3200,Math.max(950,freq*3.8));},
-endCutoff:function(freq){return Math.min(3200,Math.max(950,freq*3.8));},
-maxPeak:0.42,
-velScale:0.38,
-attackSec:0.026,
-sustainRatio:0.94,
-harmonicDecay:false,
-sustained:true,
-vibratoHz:5.1,
-vibratoCents:6.5,
-panWidth:0.10
-});
-}
 function schedulePianoVoice(midi,startTime,durationSec,velocity,opts){
 if(!audioCtx||!Number.isFinite(midi))return;
 var o=opts||{};
 var clamped=Math.max(21,Math.min(108,Math.round(midi)));
 var hand=o.hand||'rh';
 var voice=o.voice||(hand==='rh'?'soprano':'bass');
-var pedaled=Boolean(o.pedaled);
 Array.from(activeVoices).forEach(function(v){
 if(v.voice===voice&&v.startTime<startTime - 0.002&&typeof v.dampAt==='function'){
-v.dampAt(startTime,engineSettings.timbre==='organ'?0.075:0.055);
+v.dampAt(startTime + 0.022,v.midi<55?0.115:0.090);
 }
 });
 recordMidiEvent({
@@ -1157,12 +1220,7 @@ time:startTime,status:0x90,channel:0,midi:clamped,
 velocity:Math.max(1,Math.min(127,Math.round(velocity*127))),
 hand:hand,voice:voice,label:'NOTE_ON'
 });
-var tMode=o.forceTimbre||engineSettings.timbre;
-if(tMode==='organ'){
-playPipeOrganVoice(clamped,startTime,durationSec,velocity,o);
-}else if(tMode==='piano_flute'&&voice==='soprano'&&!o.ignoreMix){
-playFluteGuideVoice(clamped,startTime,durationSec,velocity,o);
-}else if(!playSampledPiano(clamped,startTime,durationSec,velocity,o)){
+if(!playSampledPiano(clamped,startTime,durationSec,velocity,o)){
 playSynthPiano(clamped,startTime,durationSec,velocity,o);
 }
 }
@@ -2222,8 +2280,8 @@ var prevMidi=idx>0?allNotes[idx - 1].midi:n.midi;
 var contour=Math.max(-4,Math.min(4,n.midi - prevMidi))*0.45;
 var aftertouchBoost=(liveAftertouch - 0.38)*3.2;
 var velDelta=n.humanVelDelta||0;
-var sopMidiVel=Math.max(87,Math.min(104,Math.round(94.5 + metric + phraseShape + contour + aftertouchBoost + velDelta)));
-var offsetMs=engineSettings.timbre==='organ'?(n.humanSharedMs||0):(n.humanTotalMs||0);
+var sopMidiVel=Math.max(81,Math.min(97,Math.round(89.5 + metric + phraseShape + contour + aftertouchBoost + velDelta)));
+var offsetMs=n.humanTotalMs||0;
 return{
 velocity:midiVelToNorm(sopMidiVel),
 midiVel:sopMidiVel,
@@ -2236,16 +2294,16 @@ var atShift=(liveAftertouch - 0.38)*3.0;
 var cadenceLift=ev.isFinalHarm?1.5:0;
 var velDelta=(vObj&&vObj.humanVelDelta)?vObj.humanVelDelta:0;
 if(voice==='bass'){
-var base=ev.kind==='passing-tone'?78:80;
-return midiVelToNorm(Math.max(72,Math.min(88,Math.round(base + cadenceLift + atShift + velDelta))));
+var base=ev.kind==='passing-tone'?73:75;
+return midiVelToNorm(Math.max(68,Math.min(83,Math.round(base + cadenceLift + atShift + velDelta))));
 }
 if(voice==='alto'||voice==='tenor'){
-var baseInner=67;
-if(ev.kind==='passing-tone')baseInner=65;
-else if(ev.kind==='suspension-resolve')baseInner=64;
-return midiVelToNorm(Math.max(59,Math.min(75,Math.round(baseInner +(ev.isFinalHarm?1:0)+ atShift + velDelta))));
+var baseInner=63;
+if(ev.kind==='passing-tone')baseInner=61;
+else if(ev.kind==='suspension-resolve')baseInner=60;
+return midiVelToNorm(Math.max(56,Math.min(70,Math.round(baseInner +(ev.isFinalHarm?1:0)+ atShift + velDelta))));
 }
-return midiVelToNorm(Math.max(87,Math.min(104,Math.round(95 + atShift + velDelta))));
+return midiVelToNorm(Math.max(81,Math.min(97,Math.round(89.5 + atShift + velDelta))));
 }
 function triggerAccompEvent(ev,baseAudioTime,secPerPulse,opts){
 if(!audioCtx||!ev)return 0;
@@ -2259,6 +2317,9 @@ return{voice:idx===0?'bass':(idx===1?'tenor':'alto'),midi:m,durPulses:ev.durPuls
 });
 var durMult=o.durMult!=null?o.durMult:0.995;
 var pedaled=Boolean(o.pedaled);
+if(ev.isChordChange&&!o.ignoreMix){
+cycleSustainPedal(eventStart);
+}
 var maxDurSec=0.25;
 voices.forEach(function(v){
 var vPulses=v.durPulses!=null?v.durPulses:(ev.durPulses||1.0);
@@ -2267,10 +2328,11 @@ var durSec=Math.max(0.18,vPulses*secPerPulse*durMult*vDurFactor);
 if(durSec>maxDurSec)maxDurSec=durSec;
 var vel=computeChoraleVoiceVelocity(v.voice,ev,v);
 var hand=v.voice==='soprano'?'rh':'lh';
-var offsetMs=(v.humanSharedMs||0)+(engineSettings.timbre==='organ'?0:(v.humanRollMs||0));
+var offsetMs=(v.humanSharedMs||0)+(v.humanRollMs||0);
 var vStart=Math.max(now + 0.002,eventStart + offsetMs / 1000);
+var vPedaled=pedaled||(vPulses>=0.72&&!o.ignoreMix);
 schedulePianoVoice(v.midi,vStart,durSec,vel,{
-hand:hand,voice:v.voice,pedaled:pedaled,ignoreMix:Boolean(o.ignoreMix)
+hand:hand,voice:v.voice,pedaled:vPedaled,ignoreMix:Boolean(o.ignoreMix)
 });
 });
 return maxDurSec;
@@ -5563,7 +5625,7 @@ queuedNext:null,
 bpmByHymn:saved.bpmByHymn||{},
 transposeByHymn:saved.transposeByHymn||{},
 vocalRange:saved.vocalRange||null,
-timbre:saved.timbre||'piano',
+timbre:'piano',
 melodyLevel:saved.melodyLevel!=null?Number(saved.melodyLevel):1.0,
 accompLevel:saved.accompLevel!=null?Number(saved.accompLevel):1.0,
 melodyFade:Boolean(saved.melodyFade),
@@ -9416,7 +9478,7 @@ function syncHmSamplePillUi(st){
 var audio=getHmAudio();
 if(!hmEls.samplePill||!audio)return;
 var sSt=(st&&st.state)?st.state:(audio.getSampleLoadState?audio.getSampleLoadState():'ready');
-if(hmState.timbre==='organ'||sSt==='ready'||sSt==='idle'){
+if(sSt==='ready'||sSt==='idle'){
 hmEls.samplePill.hidden=true;
 }else if(sSt==='loading'){
 var pct=(st&&st.totalCount)?Math.min(99,Math.round((st.loadedCount / Math.min(9,st.totalCount))*100)):0;
@@ -9462,7 +9524,6 @@ if(hmEls.orbArc)hmEls.orbArc.style.strokeDashoffset=(HM_RING_CIRCUM*(1 - frac)).
 if(hmEls.lyricProgFill)hmEls.lyricProgFill.style.transform='scaleX(' + frac.toFixed(4)+ ')';
 if(hmEls.nextLine)hmEls.nextLine.classList.toggle('is-imminent',isHmPlaying()&&frac>=0.72);
 hmEls.transVal.textContent=(tSemi>0?'+':'')+ tSemi + ' st';
-hmEls.timbreSel.value=hmState.timbre;
 hmEls.melSlider.value=String(Math.round(hmState.melodyLevel*100));
 hmEls.accSlider.value=String(Math.round(hmState.accompLevel*100));
 hmEls.btnFade.classList.toggle('is-active',hmState.melodyFade);
@@ -9603,7 +9664,9 @@ if(ev.seqPulse>horizonPulse)break;
 ptrState.nextAccompPtr++;
 if(ev.isChordChange)ptrState.nextHarmPtr=Math.max(ptrState.nextHarmPtr,ev.harmIdx + 1);
 if(!hmState.includeChords)continue;
-var beatAt=Math.max(now + 0.002,originAudioTime + ev.seqPulse*secPerPulse);
+var rawBeatAt=originAudioTime + ev.seqPulse*secPerPulse;
+if(rawBeatAt<now - 0.30)continue;
+var beatAt=Math.max(now + 0.002,rawBeatAt);
 var touchesEnd=(ev.seqPulse +(ev.durPulses||1))>=compiled.totalPulses - 0.06;
 audio.triggerAccompEvent(ev,beatAt,secPerPulse,{
 durMult:(touchesEnd&&opts.hasFollowingSameStanza)?1.08:0.995,
@@ -9616,7 +9679,9 @@ var n=compiled.notes[idx];
 if(n.seqPulse>horizonPulse)break;
 ptrState.nextNotePtr++;
 var hNote=audio.humanizeMelodyNote(n,idx,compiled.notes,hDef);
-var startAt=Math.max(now + 0.002,originAudioTime + n.seqPulse*secPerPulse +(hNote.microOffsetSec||0));
+var rawStartAt=originAudioTime + n.seqPulse*secPerPulse +(hNote.microOffsetSec||0);
+if(rawStartAt<now - 0.30)continue;
+var startAt=Math.max(now + 0.002,rawStartAt);
 var touchesEndN=(n.seqPulse + n.playDurPulses)>=compiled.totalPulses - 0.06;
 var playDurSec=Math.max(0.18,n.playDurPulses*secPerPulse*((touchesEndN&&opts.hasFollowingSameStanza)?1.08:0.995)*(hNote.durMult||1));
 if(!n.isTieStop){
@@ -9629,6 +9694,10 @@ hmState.lastStruckNoteDurSec=playDurSec;
 }
 }
 function scheduleHmAudioAhead(){
+if(typeof document!=='undefined'&&document.hidden){
+releaseAllActiveHolds();
+return;
+}
 var audio=getHmAudio();
 var ctx=audio?audio.getAudioContext():null;
 if(!isHmPlaying()||!ctx||!hmState.compiled)return;
@@ -9935,7 +10004,7 @@ hmState.nextAccompPtr++;
 }
 var myToken=++hmState.launchToken;
 var sampleSt=audio.getSampleLoadState?audio.getSampleLoadState():'ready';
-var needsWait=(hmState.timbre!=='organ'&&sampleSt!=='ready'&&sampleSt!=='offline')||ctx.state!=='running';
+var needsWait=(sampleSt!=='ready'&&sampleSt!=='offline')||ctx.state!=='running';
 if(needsWait){
 hmState.isLoadingSamples=true;
 syncHmPlaybackButtonsUi();
@@ -10152,7 +10221,6 @@ els.hymnDock.innerHTML=
 '<div class="hm-studio-drawer" data-hm-el="studioDrawer" hidden>' +
 '<div class="hm-studio-row">' +
 '<div class="hm-studio-group"><span>Tono:</span><button type="button" class="hm-mini-btn" data-od-hmdock="trans-down">\u22121</button><b data-hm-el="transVal">0 st</b><button type="button" class="hm-mini-btn" data-od-hmdock="trans-up">+1</button><button type="button" class="hm-mini-btn" data-od-hmdock="trans-reset">0</button></div>' +
-'<div class="hm-studio-group"><span>Sonido:</span><select data-hm-el="timbreSel" aria-label="Instrumento"><option value="piano">Piano</option><option value="organ">\u00d3rgano lit\u00fargico</option><option value="piano_flute">Piano + Flauta gu\u00eda</option></select></div>' +
 '<div class="hm-studio-group"><span>Melod\u00eda:</span><input type="range" class="hm-mini-slider" data-hm-el="melSlider" min="0" max="100" value="100" aria-label="Volumen melod\u00eda"><span>Acomp:</span><input type="range" class="hm-mini-slider" data-hm-el="accSlider" min="0" max="100" value="100" aria-label="Volumen acompa\u00f1amiento"></div>' +
 '<button type="button" class="hm-action-chip" data-hm-el="btnFade" data-od-hmdock="fade">Desvanecer gu\u00eda</button>' +
 '<button type="button" class="hm-action-chip" data-hm-el="btnCountIn" data-od-hmdock="count-in">Intro / Respira</button>' +
@@ -10215,10 +10283,6 @@ hmPendingNoteTimers.push(setTimeout(function(){hEl.classList.remove('is-playing'
 }
 });
 hmEls.tempoSlider.addEventListener('input',function(ev){setHmBpm(ev.target.value);});
-hmEls.timbreSel.addEventListener('change',function(){
-hmState.timbre=hmEls.timbreSel.value;
-syncHmEngineAudioSettings();persistPrefs();syncHmSamplePillUi();
-});
 hmEls.melSlider.addEventListener('input',function(){
 hmState.melodyLevel=Number(hmEls.melSlider.value)/ 100;
 syncHmEngineAudioSettings();persistPrefs();
@@ -11040,12 +11104,20 @@ stopAntiphonHold(false);
 chantState.activePointerId=null;
 releaseHoldStep();
 }
-if(hmState.isHolding||hmState.isCountingIn||hmState.isLoadingSamples){
+if(isHmPlaying()||hmState.isCountingIn||hmState.isLoadingSamples){
 hmState.activePointerId=null;
-stopHmPlayback(false);
+var audio=getHmAudio();
+var ctx=audio?audio.getAudioContext():null;
+if(isHmPlaying()&&ctx&&hmState.compiled){
+var livePulse=Math.max(0,hmAudioTimeToPulse(audio.getVisualAudioTime(ctx),getHmCurrentBpm()));
+hmState.cursorPulse=Math.min(hmState.compiled.totalPulses,livePulse);
+}
+stopHmPlayback(true);
+if(hmEls.orbCaption)hmEls.orbCaption.textContent='Pausado \u00b7 Pulsa \u25b6 para continuar';
 }
 }
 window.addEventListener('blur',releaseAllActiveHolds);
+window.addEventListener('pagehide',releaseAllActiveHolds);
 function isTextInputTarget(el){
 if(!el)return false;
 if(el.isContentEditable)return true;
