@@ -2,16 +2,20 @@
 <html lang="es">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#9b1c31">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Oración Diaria">
   <title>Oración Diaria — Himnario Luterano</title>
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=EB+Garamond:ital,wght@0,400..700;1,400..700&family=Inter:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="oracion-diaria.css?v=3913ee3f">
-  <style>body{margin:0;padding:0 0 36px;background:#eae6de;}.od-page-wrap{padding:18px 12px 0;}</style>
+  <link rel="stylesheet" href="oracion-diaria.css?v=5f953c93">
+  <style>body{margin:0;padding:0 0 36px;background:#eae6de;}.od-page-wrap{padding:18px 12px 0;padding-left:max(12px,env(safe-area-inset-left,0px));padding-right:max(12px,env(safe-area-inset-right,0px));}</style>
 </head>
 <body>
 <style>
@@ -70,6 +74,10 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
 }
 .od-sqs-hero-section .od-sqs-section-ambient {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   overflow: hidden;
   pointer-events: none;
@@ -109,6 +117,10 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
 #od-sqs-hero-header .od-candle-room-shade,
 .od-sqs-hero-section .od-candle-room-shade {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 1;
   pointer-events: none;
@@ -120,12 +132,15 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     rgba(2, 1, 1, 0.56) 100%
   );
   opacity: 0.66;
-  will-change: opacity;
 }
 
 #od-sqs-hero-header .od-candle-room-glow,
 .od-sqs-hero-section .od-candle-room-glow {
   position: absolute;
+  top: -12%;
+  right: -8%;
+  bottom: -12%;
+  left: -8%;
   inset: -12% -8%;
   z-index: 1;
   pointer-events: none;
@@ -140,11 +155,14 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     rgba(0, 0, 0, 0) 100%
   );
   opacity: 0.62;
-  will-change: opacity, transform;
 }
 
 #od-sqs-hero-header .od-candle-room-bloom {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 3;
   pointer-events: none;
@@ -156,7 +174,6 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     rgba(0, 0, 0, 0) 80%
   );
   opacity: 0.16;
-  will-change: opacity;
 }
 
 #od-sqs-hero-header .od-hero-inner {
@@ -634,11 +651,15 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
   right: clamp(0.65rem, 2vw, 1.15rem);
   bottom: 0.55rem;
   z-index: 4;
+  -webkit-appearance: none;
   appearance: none;
   display: inline-flex;
   align-items: center;
+  min-height: 28px;
   gap: 0.36rem;
   padding: 0.24rem 0.58rem;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   border-radius: 999px;
   border: 1px solid rgba(247, 229, 168, 0.24);
   background: rgba(10, 7, 3, 0.24);
@@ -2289,6 +2310,12 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     return cachedLightEls;
   }
 
+  var isTouchHeaderDevice = (typeof window !== 'undefined') && (
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+    ('ontouchstart' in window) ||
+    ((typeof navigator !== 'undefined' && navigator.maxTouchPoints) ? navigator.maxTouchPoints > 0 : false)
+  );
+
   function applyLightFrame(flicker) {
     var els = getLightEls();
     var hero = els.hero;
@@ -2297,7 +2324,7 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
     var roomShade = els.roomShade;
     var iconHalo = els.iconHalo;
 
-    if (hero && hero.style && typeof hero.style.setProperty === 'function') {
+    if (!isTouchHeaderDevice && hero && hero.style && typeof hero.style.setProperty === 'function') {
       var glowVal = 9 + 11 * flicker;
       if (Math.abs(glowVal - lastGlowPx) >= 0.65) {
         lastGlowPx = glowVal;
@@ -2354,19 +2381,21 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
       applyLightFrame(0.65);
       return;
     }
-    if (!lightHeroInView) {
+    if (!lightHeroInView || (typeof document !== 'undefined' && document.hidden)) {
       stopLightLoop();
       return;
     }
     if (lightRafId !== null) return;
 
+    var frameMinMs = isTouchHeaderDevice ? 100 : 44;
+
     function lightTick(ts) {
-      if (!lightHeroInView) {
+      if (!lightHeroInView || (typeof document !== 'undefined' && document.hidden)) {
         lightRafId = null;
         return;
       }
       var now = ts || 0;
-      if (!lastLightFrameTs || now - lastLightFrameTs >= 44) {
+      if (!lastLightFrameTs || now - lastLightFrameTs >= frameMinMs) {
         lastLightFrameTs = now;
         applyLightFrame(computeFlameState(now));
       }
@@ -2536,7 +2565,7 @@ body:not(.sqs-edit-mode-active) .od-sqs-hero-section .fe-block {
   <main class="od-page-wrap">
     <div id="oracion-diaria-app" data-base-url="."></div>
   </main>
-  <script src="oracion-diaria.js?v=3913ee3f" defer></script>
-  <script>if("serviceWorker"in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("./sw.js").catch(function(){});});}</script>
+  <script src="oracion-diaria.js?v=5f953c93" defer></script>
+  <script>if("serviceWorker"in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("./sw.js",{updateViaCache:"none"}).catch(function(){});});}</script>
 </body>
 </html>
