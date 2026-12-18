@@ -1,12 +1,12 @@
-const CACHE_NAME = 'od-hl-b3964c5f';
+const CACHE_NAME = 'od-hl-fb57720a';
 const SAMPLE_CACHE = 'lsb-piano-samples-v1';
 const SHELL_URLS = [
   './',
   './index.html',
   './oracion-diaria.css',
-  './oracion-diaria.css?v=b3964c5f',
+  './oracion-diaria.css?v=fb57720a',
   './oracion-diaria.js',
-  './oracion-diaria.js?v=b3964c5f',
+  './oracion-diaria.js?v=fb57720a',
   './manifest.webmanifest',
   './apple-touch-icon.png',
   './icon.svg',
