@@ -94,8 +94,58 @@ echoMute:false
 };
 var lastRawCtxTime=-1;
 var lastRawPerfMs=0;
+var reverbIdleTimer=null;
+var idleBgTimer=null;
+var cachedIrSR=0;
+var cachedIrDur=0;
+var cachedIrL=null;
+var cachedIrR=null;
+var cachedNoiseSR=0;
+var cachedNoiseArr=null;
+var cachedDamperSR=0;
+var cachedDamperArr=null;
+function createLRU(maxSize){
+var cap=maxSize||256;
+var map=new Map();
+return{
+get:function(key){
+if(!map.has(key))return undefined;
+var val=map.get(key);
+map.delete(key);
+map.set(key,val);
+return val;
+},
+set:function(key,val){
+if(map.has(key))map.delete(key);
+else if(map.size>=cap){
+var firstKey=map.keys().next().value;
+map.delete(firstKey);
+}
+map.set(key,val);
+return val;
+}
+};
+}
+var chordParseCache=createLRU(256);
+var satbCandCache=createLRU(256);
+var satbSolveCache=createLRU(256);
+var accompBuildCache=createLRU(256);
+var compilePhraseCache=createLRU(256);
+var hymnDefIds=(typeof WeakMap!=='undefined')?new WeakMap():null;
+var nextHymnDefId=1;
+function getHymnDefId(hymnDef){
+if(!hymnDef||typeof hymnDef!=='object'||!hymnDefIds)return 0;
+var id=hymnDefIds.get(hymnDef);
+if(!id){
+id=nextHymnDefId++;
+hymnDefIds.set(hymnDef,id);
+}
+return id;
+}
 function escXml(s){
-return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+var str=String(s);
+if(str.indexOf('&')===-1&&str.indexOf('<')===-1&&str.indexOf('>')===-1&&str.indexOf('"')===-1)return str;
+return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 function midiToFreq(midi){
 return 440*Math.pow(2,(midi - 69)/ 12);
@@ -206,7 +256,8 @@ if(midiEventLog.length>400)midiEventLog.shift();
 }
 function sendMidiCC64(value,atTime){
 var clamped=Math.max(0,Math.min(127,Math.round(Number(value)||0)));
-var now=audioCtx?audioCtx.currentTime:0;
+var ctxAlive=audioCtx&&audioCtx.state!=='closed';
+var now=ctxAlive?audioCtx.currentTime:0;
 var t=Math.max(now,Number.isFinite(atTime)?atTime:now);
 var isDown=clamped>=64;
 recordMidiEvent({
@@ -215,10 +266,10 @@ label:isDown?'CC64_DOWN':'CC64_UP'
 });
 midiCC64Value=clamped;
 sustainPedalDown=isDown;
-if(audioCtx){
+if(ctxAlive){
 if(!isDown){
-Array.from(activeVoices).forEach(function(v){
-if(typeof v.dampAt==='function'&&v.startTime<t - 0.002&&v.keyReleaseTime<=t + 0.004){
+activeVoices.forEach(function(v){
+if(typeof v.dampAt==='function'&&v.startTime<t - 0.002&&v.keyReleaseTime<=t + 0.004&&(!v._damped||v._dampedAt>t)){
 v.dampAt(t,0.060);
 }
 });
@@ -490,13 +541,14 @@ var sr=ctx.sampleRate||48000;
 var durSec=IS_COMPACT_DEVICE?1.45:2.25;
 var len=Math.floor(sr*durSec);
 var ir=ctx.createBuffer(2,len,sr);
+if(cachedIrSR===sr&&cachedIrDur===durSec&&cachedIrL&&cachedIrR&&cachedIrL.length===len){
+ir.getChannelData(0).set(cachedIrL);
+ir.getChannelData(1).set(cachedIrR);
+return ir;
+}
 var s=0x5A17C0DE>>>0;
-var rand=function(){
-s=(s + 0x6D2B79F5)>>>0;
-var t=imulFn(s ^(s>>>15),1|s);
-t=(t + imulFn(t ^(t>>>7),61|t))^ t;
-return(((t ^(t>>>14))>>>0)/ 4294967296)*2 - 1;
-};
+var imul=imulFn;
+var randScale=2 / 4294967296;
 var erTaps=[
 [0.011,0.42,-0.55],[0.016,0.38,0.58],[0.022,0.34,-0.40],
 [0.027,0.31,0.48],[0.033,0.27,-0.68],[0.039,0.25,0.62],
@@ -506,11 +558,14 @@ var erTaps=[
 var preDelay=Math.floor(sr*0.022);
 var decayLow=Math.exp(-6.91 / Math.max(1,sr*2.15));
 var decayHigh=Math.exp(-6.91 / Math.max(1,sr*1.05));
+var fadeDecay=Math.exp(-1 / Math.max(1,sr*0.042));
+var fadeEnd=Math.min(len,preDelay + Math.ceil(sr*0.45));
 for(var ch=0;ch<2;ch++){
 var data=ir.getChannelData(ch);
+var chOff=ch===1?0.0014:0;
 for(var ti=0;ti<erTaps.length;ti++){
 var tap=erTaps[ti];
-var idx=Math.floor(sr*(tap[0]+(ch===1?0.0014:0)));
+var idx=Math.floor(sr*(tap[0]+ chOff));
 if(idx>=0&&idx<len - 3){
 var panGain=ch===0?(0.5 - tap[2]*0.42):(0.5 + tap[2]*0.42);
 var amp=tap[1]*panGain*0.46;
@@ -520,22 +575,86 @@ data[idx + 2]+=amp*0.18;
 }
 }
 var lpLow=0,lpHigh=0;
-var envLow=1.0,envHigh=1.0;
-for(var i=preDelay;i<len;i++){
-envLow*=decayLow;
-envHigh*=decayHigh;
-var tTail=(i - preDelay)/ sr;
-var fadeIn=1.0 - Math.exp(-tTail / 0.042);
-var n=rand();
+var eLow=0.44,eHigh=0.22;
+var fadeEnv=1.0;
+var t,n;
+for(var i=preDelay;i<fadeEnd;i++){
+eLow*=decayLow;
+eHigh*=decayHigh;
+s=(s + 0x6D2B79F5)>>>0;
+t=imul(s ^(s>>>15),1|s);
+t=(t + imul(t ^(t>>>7),61|t))^ t;
+n=((t ^(t>>>14))>>>0)*randScale - 1;
 lpLow=lpLow*0.84 + n*0.16;
 lpHigh=lpHigh*0.42 + n*0.58;
-data[i]+=fadeIn*(lpLow*envLow*0.44 +(lpHigh - lpLow)*envHigh*0.22);
+data[i]+=(1.0 - fadeEnv)*(lpLow*eLow +(lpHigh - lpLow)*eHigh);
+fadeEnv*=fadeDecay;
 }
+for(var i2=fadeEnd;i2<len;i2++){
+eLow*=decayLow;
+eHigh*=decayHigh;
+s=(s + 0x6D2B79F5)>>>0;
+t=imul(s ^(s>>>15),1|s);
+t=(t + imul(t ^(t>>>7),61|t))^ t;
+n=((t ^(t>>>14))>>>0)*randScale - 1;
+lpLow=lpLow*0.84 + n*0.16;
+lpHigh=lpHigh*0.42 + n*0.58;
+data[i2]+=lpLow*eLow +(lpHigh - lpLow)*eHigh;
+}
+}
+try{
+cachedIrSR=sr;
+cachedIrDur=durSec;
+cachedIrL=new Float32Array(ir.getChannelData(0));
+cachedIrR=new Float32Array(ir.getChannelData(1));
+}catch(_){
+cachedIrSR=0;
+cachedIrL=null;
+cachedIrR=null;
 }
 return ir;
 }
+function ensureReverbBufferReady(){
+if(reverbIdleTimer){
+clearTimeout(reverbIdleTimer);
+reverbIdleTimer=null;
+}
+if(!audioCtx||audioCtx.state==='closed'||!reverbNode||reverbNode.buffer)return;
+try{
+reverbNode.buffer=buildSanctuaryImpulseResponse(audioCtx);
+}catch(_){}
+}
+function scheduleLazyReverbBuffer(){
+if(reverbIdleTimer||!audioCtx||!reverbNode||reverbNode.buffer)return;
+reverbIdleTimer=setTimeout(function(){
+reverbIdleTimer=null;
+ensureReverbBufferReady();
+},24);
+}
+function disconnectNodesSafe(src,nodes){
+var done=false;
+var timer=null;
+var cleanup=function(){
+if(done)return;
+done=true;
+if(timer){clearTimeout(timer);timer=null;}
+if(src){try{src.onended=null;}catch(_){}}
+for(var i=0;i<nodes.length;i++){
+if(nodes[i]){try{nodes[i].disconnect();}catch(_){}}
+}
+};
+return{
+cleanup:cleanup,
+arm:function(ctx,stopAt){
+if(src){try{src.onended=cleanup;}catch(_){}}
+var ms=Math.max(60,Math.ceil((stopAt -(ctx?ctx.currentTime:0))*1000)+ 120);
+timer=setTimeout(cleanup,ms);
+}
+};
+}
 function playDamperFeltNoise(atTime){
-if(!audioCtx||!damperNoiseBuffer||!exprFilter)return;
+if(!audioCtx||audioCtx.state==='closed'||!damperNoiseBuffer||!exprFilter)return;
+ensureReverbBufferReady();
 try{
 var now=audioCtx.currentTime;
 var t0=Math.max(now + 0.002,atTime);
@@ -552,20 +671,22 @@ g.gain.exponentialRampToValueAtTime(0.0001,t0 + 0.042);
 src.connect(lp);
 lp.connect(g);
 g.connect(exprFilter);
+var disc=disconnectNodesSafe(src,[src,lp,g]);
+disc.arm(audioCtx,t0 + 0.050);
 src.start(t0);
 src.stop(t0 + 0.050);
 }catch(_){}
 }
 function cycleSustainPedal(chordTime){
-if(!audioCtx)return;
+if(!audioCtx||audioCtx.state==='closed')return;
 var now=audioCtx.currentTime;
 var effChord=Math.max(now + 0.004,chordTime);
 if(Math.abs(effChord - lastPedalCycleTime)<0.035)return;
 lastPedalCycleTime=effChord;
 var clearAt=effChord + 0.036;
 var dampedAny=false;
-Array.from(activeVoices).forEach(function(v){
-if(v.voice!=='soprano'&&v.startTime<effChord - 0.025&&typeof v.dampAt==='function'){
+activeVoices.forEach(function(v){
+if(v.voice!=='soprano'&&v.startTime<effChord - 0.025&&typeof v.dampAt==='function'&&(!v._damped||v._dampedAt>clearAt)){
 v.dampAt(clearAt,v.midi<55?0.145:0.110);
 dampedAny=true;
 }
@@ -579,6 +700,13 @@ sympGain.gain.setTargetAtTime(0.038 + liveAftertouch*0.028,clearAt + 0.045,0.085
 }
 }
 function resetClosedAudioContext(){
+cancelSilentAudioIdlePause();
+if(reverbIdleTimer){clearTimeout(reverbIdleTimer);reverbIdleTimer=null;}
+if(idleBgTimer){clearTimeout(idleBgTimer);idleBgTimer=null;}
+activeVoices.forEach(function(v){
+if(v&&typeof v._cancelTimer==='function')v._cancelTimer();
+});
+activeVoices.clear();
 audioCtx=null;
 masterOutGain=null;
 dryGain=null;
@@ -600,7 +728,6 @@ noiseBuffer=null;
 damperNoiseBuffer=null;
 audioUnlockedOnce=false;
 audioUnlockedWhileRunning=false;
-activeVoices.clear();
 pianoSoftBuffers.clear();
 pianoMedBuffers.clear();
 pianoLoudBuffers.clear();
@@ -696,7 +823,6 @@ reverbHpFilter.type='highpass';
 reverbHpFilter.frequency.value=185;
 reverbHpFilter.Q.value=0.65;
 reverbNode=audioCtx.createConvolver();
-reverbNode.buffer=buildSanctuaryImpulseResponse(audioCtx);
 reverbHpFilter.connect(reverbNode);
 reverbNode.connect(wetGain);
 wetGain._convolver=reverbNode;
@@ -710,23 +836,41 @@ sympGain.gain.value=0.032;
 exprFilter.connect(sympFilter);
 sympFilter.connect(sympGain);
 sympGain.connect(reverbNode);
+scheduleLazyReverbBuffer();
 }catch(_){
 exprFilter.connect(wetGain);
 }
 try{
-var srN=audioCtx.sampleRate;
+var srN=audioCtx.sampleRate||48000;
 var nLen=Math.floor(srN*0.025);
 noiseBuffer=audioCtx.createBuffer(1,nLen,srN);
 var d=noiseBuffer.getChannelData(0);
-for(var j=0;j<nLen;j++)d[j]=(Math.random()*2 - 1)*(1 - j / nLen);
+if(cachedNoiseSR===srN&&cachedNoiseArr&&cachedNoiseArr.length===nLen){
+d.set(cachedNoiseArr);
+}else{
+var invN=1 / Math.max(1,nLen);
+for(var j=0;j<nLen;j++)d[j]=(Math.random()*2 - 1)*(1 - j*invN);
+try{cachedNoiseSR=srN;cachedNoiseArr=new Float32Array(d);}catch(_){}
+}
 var dLen=Math.floor(srN*0.048);
 damperNoiseBuffer=audioCtx.createBuffer(1,dLen,srN);
 var dd=damperNoiseBuffer.getChannelData(0);
+if(cachedDamperSR===srN&&cachedDamperArr&&cachedDamperArr.length===dLen){
+dd.set(cachedDamperArr);
+}else{
 var dlp=0;
+var omega=Math.PI / Math.max(1,dLen);
+var sinW=Math.sin(omega);
+var cosW=Math.cos(omega);
+var sCur=0,cCur=1;
 for(var dj=0;dj<dLen;dj++){
-var dEnv=Math.sin(Math.PI*(dj / dLen));
 dlp=dlp*0.88 +(Math.random()*2 - 1)*0.12;
-dd[dj]=dlp*dEnv;
+dd[dj]=dlp*sCur;
+var sNext=sCur*cosW + cCur*sinW;
+cCur=cCur*cosW - sCur*sinW;
+sCur=sNext;
+}
+try{cachedDamperSR=srN;cachedDamperArr=new Float32Array(dd);}catch(_){}
 }
 }catch(_){}
 }
@@ -784,6 +928,8 @@ g.gain.value=0;
 s.buffer=b;
 s.connect(g);
 g.connect(ctx.destination);
+var unlockDisc=disconnectNodesSafe(s,[s,g]);
+unlockDisc.arm(ctx,(ctx.currentTime||0)+ 0.05);
 if(typeof s.start==='function')s.start(0);
 else if(typeof s.noteOn==='function')s.noteOn(0);
 if(ctx.state==='running')audioUnlockedWhileRunning=true;
@@ -1001,20 +1147,26 @@ return Promise.all(workers);
 };
 var runIdleBackground=function(jobs){
 var idx=0;
+var ownerCtx=ctx;
+if(idleBgTimer){clearTimeout(idleBgTimer);idleBgTimer=null;}
 function step(){
+idleBgTimer=null;
+if(ownerCtx!==audioCtx||!audioCtx||audioCtx.state==='closed')return;
 if(idx>=jobs.length){notifySampleState();return;}
 if(activeVoices.size>0){
-setTimeout(step,320);
+idleBgTimer=setTimeout(step,320);
 return;
 }
 var job=jobs[idx++];
 job().then(function(){
-setTimeout(step,90);
+if(ownerCtx!==audioCtx||!audioCtx||audioCtx.state==='closed')return;
+idleBgTimer=setTimeout(step,90);
 },function(){
-setTimeout(step,90);
+if(ownerCtx!==audioCtx||!audioCtx||audioCtx.state==='closed')return;
+idleBgTimer=setTimeout(step,90);
 });
 }
-setTimeout(step,300);
+idleBgTimer=setTimeout(step,300);
 };
 var stage1Count=IS_COMPACT_DEVICE?9:12;
 var stage1List=SALAMANDER_SAMPLES.slice(0,stage1Count);
@@ -1047,6 +1199,7 @@ return decodePromise;
 function ensurePianoReady(timeoutMs){
 var ctx=unlockAudio();
 if(!ctx)return Promise.resolve(null);
+ensureReverbBufferReady();
 var settleP=ensureAudioRunningAndSettled();
 var needsSamples=sampleLoadState!=='ready'&&sampleLoadState!=='offline';
 if(!needsSamples){
@@ -1082,7 +1235,7 @@ if(now<sustainEnd)return Math.max(0.0001,peak*Math.pow(sustainLevel / peak,(now 
 if(now<stopAt)return Math.max(0.0001,sustainLevel*Math.pow(0.0001 / sustainLevel,(now - sustainEnd)/ Math.max(0.001,stopAt - sustainEnd)));
 return 0.0001;
 }
-function registerVoice(vObj,stopAt,primarySrc,outNode){
+function registerVoice(vObj,stopAt,primarySrc,outNode,extraNodes){
 cancelSilentAudioIdlePause();
 activeVoices.add(vObj);
 var cleaned=false;
@@ -1092,10 +1245,33 @@ if(cleaned)return;
 cleaned=true;
 if(timer){clearTimeout(timer);timer=null;}
 activeVoices.delete(vObj);
+if(primarySrc){try{primarySrc.onended=null;}catch(_){}}
 if(outNode){try{outNode.disconnect();}catch(_){}}
+if(extraNodes){
+for(var ni=0;ni<extraNodes.length;ni++){
+if(extraNodes[ni]){try{extraNodes[ni].disconnect();}catch(_){}}
+}
+}
+vObj._cleanup=null;
+vObj._cancelTimer=null;
+vObj._rescheduleCleanup=null;
 if(activeVoices.size===0)scheduleSilentAudioIdlePause();
 };
 vObj._cleanup=cleanup;
+vObj._cancelTimer=function(){
+if(timer){clearTimeout(timer);timer=null;}
+if(primarySrc){try{primarySrc.onended=null;}catch(_){}}
+};
+vObj._rescheduleCleanup=function(endCtxTime){
+if(cleaned)return;
+if(timer){clearTimeout(timer);timer=null;}
+if(audioCtx&&audioCtx.state!=='closed'){
+var ms=Math.max(60,Math.ceil((endCtxTime - audioCtx.currentTime)*1000)+ 120);
+timer=setTimeout(cleanup,ms);
+}else{
+cleanup();
+}
+};
 if(primarySrc){
 try{primarySrc.onended=cleanup;}catch(_){}
 }
@@ -1105,7 +1281,8 @@ timer=setTimeout(cleanup,ms);
 }
 }
 function playSampledPiano(midi,startTime,durSec,velocity,opts){
-if(!audioCtx)return false;
+if(!audioCtx||audioCtx.state==='closed')return false;
+ensureReverbBufferReady();
 var isReady=sampleLoadState==='ready';
 var softHit=findNearestFrom(pianoSoftBuffers,midi,isReady);
 var medHit=findNearestFrom(pianoMedBuffers,midi,isReady);
@@ -1159,6 +1336,7 @@ src.stop(stopAt + 0.05);
 var sources=[src];
 var vObj={
 midi:midi,hand:hand,voice:voice,startTime:startTime,keyReleaseTime:keyReleaseTime,
+_damped:false,_dampedAt:Infinity,
 onAftertouch:function(atVal,now){
 try{
 noteFilter.frequency.setTargetAtTime(Math.min(12500,hammerCutoff*(0.86 + atVal*0.30)),now,0.05);
@@ -1167,20 +1345,28 @@ noteFilter.frequency.setTargetAtTime(Math.min(12500,hammerCutoff*(0.86 + atVal*0
 dampAt:function(dampTime,fadeSec){
 var fs=Math.max(0.022,Number(fadeSec)||0.095);
 try{
+if(!audioCtx||audioCtx.state==='closed')return;
 var now=audioCtx.currentTime;
 var effT=Math.max(now,dampTime);
 if(startTime>effT + 0.002)return;
+if(vObj._damped&&vObj._dampedAt<=effT)return;
 var cur=Math.max(0.0001,computeEnvelopeGain(effT,startTime,attackEnd,peak,sustainEnd,sustainLevel,stopAt));
 g.gain.cancelScheduledValues(effT);
 g.gain.setValueAtTime(cur,effT);
 g.gain.exponentialRampToValueAtTime(0.0001,effT + fs);
 sources.forEach(function(s){try{s.stop(effT + fs + 0.04);}catch(_){}});
-activeVoices.delete(vObj);
+vObj._damped=true;
+vObj._dampedAt=effT;
+if(vObj._rescheduleCleanup)vObj._rescheduleCleanup(effT + fs + 0.04);
 }catch(_){}
 },
 release:function(fadeSec){
 var fs=Math.max(0.015,Number(fadeSec)||0.14);
 try{
+if(!audioCtx||audioCtx.state==='closed'){
+if(vObj._cleanup)vObj._cleanup();
+return;
+}
 var now=audioCtx.currentTime;
 if(startTime>now + 0.004){
 g.gain.cancelScheduledValues(now);
@@ -1194,14 +1380,18 @@ g.gain.cancelScheduledValues(now);
 g.gain.setValueAtTime(cur,now);
 g.gain.exponentialRampToValueAtTime(0.0001,now + fs);
 sources.forEach(function(s){try{s.stop(now + fs + 0.04);}catch(_){}});
+vObj._damped=true;
+vObj._dampedAt=now;
+if(vObj._rescheduleCleanup)vObj._rescheduleCleanup(now + fs + 0.04);
 }catch(_){}
 }
 };
-registerVoice(vObj,stopAt,sources[0],outNode);
+registerVoice(vObj,stopAt,sources[0],outNode,[src,noteFilter,g]);
 return true;
 }
 function makeOscVoice(midi,startTime,durSec,velocity,opts,partials,config){
-if(!audioCtx)return;
+if(!audioCtx||audioCtx.state==='closed')return;
+ensureReverbBufferReady();
 var hand=opts.hand||'rh';
 var voice=opts.voice||(hand==='rh'?'soprano':'bass');
 var pedaled=Boolean(opts.pedaled);
@@ -1236,6 +1426,7 @@ vGain.gain.exponentialRampToValueAtTime(0.0001,stopAt);
 filter.connect(vGain);
 var outNode=connectWithPan(vGain,midi,config.panWidth||0.22,voice,opts.ignoreMix);
 var oscs=[];
+var extraNodes=[filter,vGain];
 var lfo=null;
 var lfoGain=null;
 if(config.vibratoHz&&durSec>0.22){
@@ -1248,6 +1439,7 @@ lfoGain.gain.linearRampToValueAtTime(config.vibratoCents||6.5,startTime + Math.m
 lfo.connect(lfoGain);
 lfo.start(startTime);
 lfo.stop(stopAt + 0.05);
+extraNodes.push(lfo,lfoGain);
 }catch(_){lfo=null;lfoGain=null;}
 }
 partials.forEach(function(p){
@@ -1267,27 +1459,37 @@ og.connect(filter);
 osc.start(startTime);
 osc.stop(stopAt + 0.05);
 oscs.push(osc);
+extraNodes.push(osc,og);
 });
 var vObj={
 midi:midi,hand:hand,voice:voice,startTime:startTime,keyReleaseTime:keyReleaseTime,
+_damped:false,_dampedAt:Infinity,
 dampAt:function(dampTime,fadeSec){
 var fs=Math.max(0.015,Number(fadeSec)||0.065);
 try{
+if(!audioCtx||audioCtx.state==='closed')return;
 var now=audioCtx.currentTime;
 var effT=Math.max(now,dampTime);
 if(startTime>effT + 0.002)return;
+if(vObj._damped&&vObj._dampedAt<=effT)return;
 var cur=Math.max(0.0001,computeEnvelopeGain(effT,startTime,attackEnd,peak,sustainEnd,sustainLevel,stopAt));
 vGain.gain.cancelScheduledValues(effT);
 vGain.gain.setValueAtTime(cur,effT);
 vGain.gain.exponentialRampToValueAtTime(0.0001,effT + fs);
 oscs.forEach(function(o){try{o.stop(effT + fs + 0.04);}catch(_){}});
 if(lfo)try{lfo.stop(effT + fs + 0.04);}catch(_){}
-activeVoices.delete(vObj);
+vObj._damped=true;
+vObj._dampedAt=effT;
+if(vObj._rescheduleCleanup)vObj._rescheduleCleanup(effT + fs + 0.04);
 }catch(_){}
 },
 release:function(fadeSec){
 var fs=Math.max(0.015,Number(fadeSec)||0.12);
 try{
+if(!audioCtx||audioCtx.state==='closed'){
+if(vObj._cleanup)vObj._cleanup();
+return;
+}
 var now=audioCtx.currentTime;
 if(startTime>now + 0.004){
 vGain.gain.cancelScheduledValues(now);
@@ -1303,10 +1505,13 @@ vGain.gain.setValueAtTime(cur,now);
 vGain.gain.exponentialRampToValueAtTime(0.0001,now + fs);
 oscs.forEach(function(o){try{o.stop(now + fs + 0.04);}catch(_){}});
 if(lfo)try{lfo.stop(now + fs + 0.04);}catch(_){}
+vObj._damped=true;
+vObj._dampedAt=now;
+if(vObj._rescheduleCleanup)vObj._rescheduleCleanup(now + fs + 0.04);
 }catch(_){}
 }
 };
-registerVoice(vObj,stopAt,oscs[0],outNode);
+registerVoice(vObj,stopAt,oscs[0],outNode,extraNodes);
 }
 function playSynthPiano(midi,startTime,durSec,velocity,opts){
 makeOscVoice(midi,startTime,durSec,velocity,opts,[
@@ -1323,6 +1528,7 @@ maxPeak:0.56,velScale:0.46,attackSec:0.008,sustainRatio:0.42,harmonicDecay:true,
 }
 function schedulePianoVoice(midi,startTime,durationSec,velocity,opts){
 if(!audioCtx||audioCtx.state==='closed'||!Number.isFinite(midi))return;
+ensureReverbBufferReady();
 if(audioCtx.state!=='running'){
 try{
 var rp=audioCtx.resume();
@@ -1333,9 +1539,10 @@ var o=opts||{};
 var clamped=Math.max(21,Math.min(108,Math.round(midi)));
 var hand=o.hand||'rh';
 var voice=o.voice||(hand==='rh'?'soprano':'bass');
-Array.from(activeVoices).forEach(function(v){
-if(v.voice===voice&&v.startTime<startTime - 0.002&&typeof v.dampAt==='function'){
-v.dampAt(startTime + 0.022,v.midi<55?0.115:0.090);
+var dampAtT=startTime + 0.022;
+activeVoices.forEach(function(v){
+if(v.voice===voice&&v.startTime<startTime - 0.002&&typeof v.dampAt==='function'&&(!v._damped||v._dampedAt>dampAtT)){
+v.dampAt(dampAtT,v.midi<55?0.115:0.090);
 }
 });
 recordMidiEvent({
@@ -1348,14 +1555,20 @@ playSynthPiano(clamped,startTime,durationSec,velocity,o);
 }
 }
 function releasePianoNaturally(){
-Array.from(activeVoices).forEach(function(v){v.release(v.midi<56?0.55:0.42);});
+var list=Array.from(activeVoices);
+for(var i=0;i<list.length;i++){
+list[i].release(list[i].midi<56?0.55:0.42);
+}
 activeVoices.clear();
-sendMidiCC64(0,audioCtx?audioCtx.currentTime:0);
+sendMidiCC64(0,audioCtx&&audioCtx.state!=='closed'?audioCtx.currentTime:0);
 }
 function dampPianoQuickly(){
-Array.from(activeVoices).forEach(function(v){v.release(0.12);});
+var list=Array.from(activeVoices);
+for(var i=0;i<list.length;i++){
+list[i].release(0.12);
+}
 activeVoices.clear();
-sendMidiCC64(0,audioCtx?audioCtx.currentTime:0);
+sendMidiCC64(0,audioCtx&&audioCtx.state!=='closed'?audioCtx.currentTime:0);
 }
 function auditionSingleNote(midi){
 ensurePianoReady(1800).then(function(ctx){
@@ -1396,7 +1609,7 @@ durPulses:2.0,kind:'chorale'
 });
 }
 function playBreathPulseTick(atTime,accent){
-if(!audioCtx||!noiseBuffer)return;
+if(!audioCtx||audioCtx.state==='closed'||!noiseBuffer)return;
 try{
 var src=audioCtx.createBufferSource();
 src.buffer=noiseBuffer;
@@ -1411,6 +1624,8 @@ g.gain.exponentialRampToValueAtTime(0.0001,atTime + 0.045);
 src.connect(bp);
 bp.connect(g);
 g.connect(dryGain||masterOutGain||audioCtx.destination);
+var disc=disconnectNodesSafe(src,[src,bp,g]);
+disc.arm(audioCtx,atTime + 0.055);
 src.start(atTime);
 src.stop(atTime + 0.055);
 }catch(_){}
@@ -1466,6 +1681,8 @@ return new Set(DIATONIC_SCALE_PCS.map(function(iv){return(tonicPc + iv)% 12;}));
 }
 function parseChordSymbol(sym){
 if(!sym)return null;
+var cached=chordParseCache.get(sym);
+if(cached!==undefined)return cached;
 var main=sym,bass=null;
 if(sym.indexOf('/')!==-1){
 var sp=sym.split('/',2);
@@ -1480,10 +1697,12 @@ var rootPc=((STEP_SEMITONE[rStep]+ rAlt)% 12 + 12)% 12;
 var bassPc=rootPc;
 if(bass){
 var bStep=bass[0].toUpperCase();
-var bAlt=bass.slice(1).startsWith('#')?1:(bass.slice(1).startsWith('b')?-1:0);
+var bRest=bass.slice(1);
+var bAlt=bRest.startsWith('#')?1:(bRest.startsWith('b')?-1:0);
 bassPc=((STEP_SEMITONE[bStep]+ bAlt)% 12 + 12)% 12;
 }
-return{sym:sym,rootStep:rStep,rootAlter:rAlt,rootPc:rootPc,suffix:rest,bass:bass,bassPc:bassPc};
+var out={sym:sym,rootStep:rStep,rootAlter:rAlt,rootPc:rootPc,suffix:rest,bass:bass,bassPc:bassPc};
+return chordParseCache.set(sym,out);
 }
 function analyzeChoraleChord(parsed,opts){
 var o=opts||{};
@@ -1505,8 +1724,11 @@ cadenceType='V7';
 seventhPc=(rootPc + 10)% 12;
 }
 }
-var allowedSet=new Set([rootPc,thirdPc,fifthPc]);
-if(seventhPc!==null)allowedSet.add(seventhPc);
+var allowedPcs=[rootPc];
+var allowedMask=(1<<rootPc);
+if(!(allowedMask&(1<<thirdPc))){allowedPcs.push(thirdPc);allowedMask|=(1<<thirdPc);}
+if(!(allowedMask&(1<<fifthPc))){allowedPcs.push(fifthPc);allowedMask|=(1<<fifthPc);}
+if(seventhPc!==null&&!(allowedMask&(1<<seventhPc))){allowedPcs.push(seventhPc);allowedMask|=(1<<seventhPc);}
 return{
 sym:parsed.sym,rootStep:parsed.rootStep,rootAlter:parsed.rootAlter,
 suffix:parsed.suffix,bass:parsed.bass,bassPc:bassPc,
@@ -1514,53 +1736,93 @@ isMinor:isMinor,isDim:isDim,isAug:isAug,
 isFirstInversion:bassPc===thirdPc,
 cadenceType:cadenceType,
 rootPc:rootPc,thirdPc:thirdPc,fifthPc:fifthPc,seventhPc:seventhPc,
-allowedPcs:Array.from(allowedSet)
+allowedPcs:allowedPcs,allowedMask:allowedMask
 };
 }
-function enumerateSATBCandidates(chordSpec,sopranoMidi){
+function enumerateSATBFlat(chordSpec,sopranoMidi){
 var rootPc=chordSpec.rootPc,thirdPc=chordSpec.thirdPc,fifthPc=chordSpec.fifthPc;
-var seventhPc=chordSpec.seventhPc,bassPc=chordSpec.bassPc,allowedPcs=chordSpec.allowedPcs;
+var seventhPc=chordSpec.seventhPc,bassPc=chordSpec.bassPc;
 var isFirstInversion=chordSpec.isFirstInversion,cadenceType=chordSpec.cadenceType;
 var s=Math.round(sopranoMidi);
+var sevKey=seventhPc===null?-1:seventhPc;
+var cacheKey=rootPc + ':' + thirdPc + ':' + fifthPc + ':' + sevKey + ':' + bassPc + ':' +(isFirstInversion?1:0)+ ':' + cadenceType + ':' + s;
+var cached=satbCandCache.get(cacheKey);
+if(cached!==undefined)return cached;
+var allowedMask=chordSpec.allowedMask;
+if(allowedMask===undefined){
+allowedMask=0;
+var ap=chordSpec.allowedPcs;
+for(var ai0=0;ai0<ap.length;ai0++)allowedMask|=(1<<ap[ai0]);
+}
 var sPc=((s % 12)+ 12)% 12;
-var innerMin=Math.max(43,s - 12);
-var innerMax=s;
+var innerMin=s - 12;
+if(innerMin<43)innerMin=43;
+var innerStart=innerMin<45?45:innerMin;
 var innerPool=[];
-for(var m=Math.max(45,innerMin);m<=innerMax;m++){
+var innerPcs=[];
+for(var m=innerStart;m<=s;m++){
 var pc=((m % 12)+ 12)% 12;
-if(allowedPcs.indexOf(pc)!==-1)innerPool.push(m);
+if(allowedMask&(1<<pc)){
+innerPool.push(m);
+innerPcs.push(pc);
+}
 }
 if(innerPool.length<2){
-for(var m2=innerMin;m2<=s;m2++)innerPool.push(m2);
+innerPool.length=0;
+innerPcs.length=0;
+for(var m2=innerMin;m2<=s;m2++){
+innerPool.push(m2);
+innerPcs.push(((m2 % 12)+ 12)% 12);
+}
 }
 var bassPool=[];
 for(var b=36;b<=57;b++){
 if(((b % 12)+ 12)% 12===bassPc)bassPool.push(b);
 }
-var results=[];
+var outB=[];
+var outT=[];
+var outA=[];
+var outTPc=[];
+var outAPc=[];
+var outScore=[];
+var isV7=cadenceType==='V7'&&sevKey>=0;
+var bHasRoot=bassPc===rootPc;
+var bHasThird=bassPc===thirdPc;
+var bHasFifth=bassPc===fifthPc;
+var bHasSev=sevKey>=0&&bassPc===sevKey;
+var sHasRoot=sPc===rootPc;
+var sHasThird=sPc===thirdPc;
+var sHasFifth=sPc===fifthPc;
+var sHasSev=sevKey>=0&&sPc===sevKey;
+var baseRootCnt=(bHasRoot?1:0)+(sHasRoot?1:0);
+var baseThirdCnt=(bHasThird?1:0)+(sHasThird?1:0);
+var baseFifthCnt=(bHasFifth?1:0)+(sHasFifth?1:0);
+var baseSevCnt=(bHasSev?1:0)+(sHasSev?1:0);
+var innerLen=innerPool.length;
 for(var bi=0;bi<bassPool.length;bi++){
 var bVal=bassPool[bi];
-for(var ti=0;ti<innerPool.length;ti++){
+for(var ti=0;ti<innerLen;ti++){
 var t=innerPool[ti];
 if(t<=bVal + 2)continue;
-var tPc=((t % 12)+ 12)% 12;
-for(var ai=ti;ai<innerPool.length;ai++){
+var tPc=innerPcs[ti];
+var btRoot=baseRootCnt +(tPc===rootPc?1:0);
+var btThird=baseThirdCnt +(tPc===thirdPc?1:0);
+var btFifth=baseFifthCnt +(tPc===fifthPc?1:0);
+var btSev=baseSevCnt +(sevKey>=0&&tPc===sevKey?1:0);
+for(var ai=ti;ai<innerLen;ai++){
 var a=innerPool[ai];
 if(a>s)continue;
-var aPc=((a % 12)+ 12)% 12;
-var pcs=[bassPc,tPc,aPc,sPc];
-if(pcs.indexOf(rootPc)===-1||pcs.indexOf(thirdPc)===-1)continue;
-if(cadenceType==='V7'&&seventhPc!==null&&pcs.indexOf(seventhPc)===-1)continue;
-var rootCnt=0,thirdCnt=0,fifthCnt=0,sevCnt=0;
-for(var k=0;k<4;k++){
-var p=pcs[k];
-if(p===rootPc)rootCnt++;
-else if(p===thirdPc)thirdCnt++;
-else if(p===fifthPc)fifthCnt++;
-else if(seventhPc!==null&&p===seventhPc)sevCnt++;
-}
+var aPc=innerPcs[ai];
+var rootCnt=btRoot +(aPc===rootPc?1:0);
+if(rootCnt===0)continue;
+var thirdCnt=btThird +(aPc===thirdPc?1:0);
+if(thirdCnt===0)continue;
+var sevCnt=btSev +(sevKey>=0&&aPc===sevKey?1:0);
+if(isV7&&sevCnt===0)continue;
 if(sevCnt>1)continue;
 if(isFirstInversion&&thirdCnt>1)continue;
+var fifthCnt=btFifth;
+if(aPc!==rootPc&&aPc!==thirdPc&&aPc===fifthPc)fifthCnt++;
 var staticScore=0;
 if(rootCnt===2)staticScore -=2.8;
 else if(rootCnt===1&&cadenceType!=='V7')staticScore +=1.4;
@@ -1575,50 +1837,110 @@ if(bVal<40)staticScore +=(40 - bVal)*0.35;
 if(bVal>55)staticScore +=(bVal - 55)*0.6;
 if(t<48)staticScore +=(48 - t)*0.5;
 if(a>71)staticScore +=(a - 71)*0.6;
-results.push({
-voices:[bVal,t,a,s],
-bassMidi:bVal,tenorMidi:t,altoMidi:a,sopranoMidi:s,
-staticScore:staticScore
-});
+outB.push(bVal);
+outT.push(t);
+outA.push(a);
+outTPc.push(tPc);
+outAPc.push(aPc);
+outScore.push(staticScore);
 }
 }
 }
-if(!results.length){
+if(!outB.length){
 for(var bIdx=0;bIdx<bassPool.length;bIdx++){
 var bb=bassPool[bIdx];
-for(var ti2=0;ti2<innerPool.length;ti2++){
+for(var ti2=0;ti2<innerLen;ti2++){
 var tt=innerPool[ti2];
 if(tt<=bb)continue;
-for(var ai2=0;ai2<innerPool.length;ai2++){
+var tPc2=innerPcs[ti2];
+for(var ai2=0;ai2<innerLen;ai2++){
 var aa=innerPool[ai2];
 if(aa<tt||aa>s)continue;
-var pcs2=[bassPc,((tt % 12)+ 12)% 12,((aa % 12)+ 12)% 12,sPc];
-if(pcs2.indexOf(rootPc)===-1||pcs2.indexOf(thirdPc)===-1)continue;
-results.push({voices:[bb,tt,aa,s],bassMidi:bb,tenorMidi:tt,altoMidi:aa,sopranoMidi:s,staticScore:8.0});
+var aPc2=innerPcs[ai2];
+if(!(bHasRoot||tPc2===rootPc||aPc2===rootPc||sHasRoot))continue;
+if(!(bHasThird||tPc2===thirdPc||aPc2===thirdPc||sHasThird))continue;
+outB.push(bb);
+outT.push(tt);
+outA.push(aa);
+outTPc.push(tPc2);
+outAPc.push(aPc2);
+outScore.push(8.0);
 }
 }
 }
 }
-if(!results.length){
+if(!outB.length){
 var bf=36 + bassPc;
 var af=Math.max(s - 12,Math.min(s - 3,bf + 12));
 var tf=Math.max(s - 12,Math.min(af - 3,bf + 7));
-results.push({voices:[bf,tf,af,s],bassMidi:bf,tenorMidi:tf,altoMidi:af,sopranoMidi:s,staticScore:20.0});
+outB.push(bf);
+outT.push(tf);
+outA.push(af);
+outTPc.push(((tf % 12)+ 12)% 12);
+outAPc.push(((af % 12)+ 12)% 12);
+outScore.push(20.0);
+}
+var n=outB.length;
+var flat={
+len:n,
+s:s,
+bass:new Int16Array(outB),
+tenor:new Int16Array(outT),
+alto:new Int16Array(outA),
+tPc:new Uint8Array(outTPc),
+aPc:new Uint8Array(outAPc),
+score:new Float64Array(outScore)
+};
+return satbCandCache.set(cacheKey,flat);
+}
+function flatCandToObject(flat,idx){
+var bVal=flat.bass[idx];
+var tVal=flat.tenor[idx];
+var aVal=flat.alto[idx];
+var sVal=flat.s;
+return{
+voices:[bVal,tVal,aVal,sVal],
+bassMidi:bVal,tenorMidi:tVal,altoMidi:aVal,sopranoMidi:sVal,
+staticScore:flat.score[idx]
+};
+}
+function enumerateSATBCandidates(chordSpec,sopranoMidi){
+var flat=enumerateSATBFlat(chordSpec,sopranoMidi);
+var results=new Array(flat.len);
+for(var i=0;i<flat.len;i++){
+results[i]=flatCandToObject(flat,i);
 }
 return results;
 }
 function hasParallelFifthOrOctave(prevVoices,currVoices){
 if(!prevVoices||!currVoices||prevVoices.length<4||currVoices.length<4)return false;
-for(var i=0;i<4;i++){
-for(var j=i + 1;j<4;j++){
-var d1=currVoices[i]- prevVoices[i];
-var d2=currVoices[j]- prevVoices[j];
-if(d1===0||d2===0)continue;
-if(d1*d2<=0)continue;
-var prevMod=Math.abs(prevVoices[j]- prevVoices[i])% 12;
-var currMod=Math.abs(currVoices[j]- currVoices[i])% 12;
-if((prevMod===0&&currMod===0)||(prevMod===7&&currMod===7))return true;
+var p0=prevVoices[0],p1=prevVoices[1],p2=prevVoices[2],p3=prevVoices[3];
+var c0=currVoices[0],c1=currVoices[1],c2=currVoices[2],c3=currVoices[3];
+var d0=c0 - p0,d1=c1 - p1,d2=c2 - p2,d3=c3 - p3;
+var pd,cd,pm,cm;
+if(d0!==0&&d1!==0&&d0*d1>0){
+pd=p1 - p0;if(pd<0)pd=-pd;pm=pd % 12;
+if(pm===0||pm===7){cd=c1 - c0;if(cd<0)cd=-cd;cm=cd % 12;if(pm===cm)return true;}
 }
+if(d0!==0&&d2!==0&&d0*d2>0){
+pd=p2 - p0;if(pd<0)pd=-pd;pm=pd % 12;
+if(pm===0||pm===7){cd=c2 - c0;if(cd<0)cd=-cd;cm=cd % 12;if(pm===cm)return true;}
+}
+if(d0!==0&&d3!==0&&d0*d3>0){
+pd=p3 - p0;if(pd<0)pd=-pd;pm=pd % 12;
+if(pm===0||pm===7){cd=c3 - c0;if(cd<0)cd=-cd;cm=cd % 12;if(pm===cm)return true;}
+}
+if(d1!==0&&d2!==0&&d1*d2>0){
+pd=p2 - p1;if(pd<0)pd=-pd;pm=pd % 12;
+if(pm===0||pm===7){cd=c2 - c1;if(cd<0)cd=-cd;cm=cd % 12;if(pm===cm)return true;}
+}
+if(d1!==0&&d3!==0&&d1*d3>0){
+pd=p3 - p1;if(pd<0)pd=-pd;pm=pd % 12;
+if(pm===0||pm===7){cd=c3 - c1;if(cd<0)cd=-cd;cm=cd % 12;if(pm===cm)return true;}
+}
+if(d2!==0&&d3!==0&&d2*d3>0){
+pd=p3 - p2;if(pd<0)pd=-pd;pm=pd % 12;
+if(pm===0||pm===7){cd=c3 - c2;if(cd<0)cd=-cd;cm=cd % 12;if(pm===cm)return true;}
 }
 return false;
 }
@@ -1670,23 +1992,92 @@ if(c[vv]- p[vv]===1)cost -=2.6;
 }
 return cost;
 }
+function cloneChordSpec(sp){
+if(!sp)return sp;
+return{
+sym:sp.sym,rootStep:sp.rootStep,rootAlter:sp.rootAlter,
+suffix:sp.suffix,bass:sp.bass,bassPc:sp.bassPc,
+isMinor:sp.isMinor,isDim:sp.isDim,isAug:sp.isAug,
+isFirstInversion:sp.isFirstInversion,
+cadenceType:sp.cadenceType,
+rootPc:sp.rootPc,thirdPc:sp.thirdPc,fifthPc:sp.fifthPc,seventhPc:sp.seventhPc,
+allowedPcs:sp.allowedPcs?sp.allowedPcs.slice():[]
+};
+}
+function cloneSATBCand(ch){
+if(!ch)return ch;
+return{
+voices:ch.voices?ch.voices.slice():[],
+bassMidi:ch.bassMidi,tenorMidi:ch.tenorMidi,altoMidi:ch.altoMidi,sopranoMidi:ch.sopranoMidi,
+staticScore:ch.staticScore
+};
+}
+function cloneSATBHarmonies(list){
+var out=new Array(list.length);
+for(var i=0;i<list.length;i++){
+var h=list[i];
+var sus=h.suspension?{voice:h.suspension.voice,fromMidi:h.suspension.fromMidi,toMidi:h.suspension.toMidi,resolvePulse:h.suspension.resolvePulse}:null;
+out[i]={
+harmIdx:h.harmIdx,seqPulse:h.seqPulse,durPulses:h.durPulses,sym:h.sym,fifths:h.fifths,
+cadenceType:h.cadenceType,spec:cloneChordSpec(h.spec),voices:h.voices?h.voices.slice():[],
+bassMidi:h.bassMidi,tenorMidi:h.tenorMidi,altoMidi:h.altoMidi,sopranoMidi:h.sopranoMidi,
+upperNotes:h.upperNotes?h.upperNotes.slice():[],midiNotes:h.midiNotes?h.midiNotes.slice():[],
+suspension:sus,cand:cloneSATBCand(h.cand)
+};
+}
+return out;
+}
+function buildSatbCacheKey(rawHarmonies,notes,totalPulses,prevPhraseSATB){
+var k=totalPulses + '|';
+if(prevPhraseSATB&&prevPhraseSATB.voices){
+var pv=prevPhraseSATB.voices;
+k +=pv[0]+ ',' + pv[1]+ ',' + pv[2]+ ',' + pv[3];
+}else{
+k +='N';
+}
+k +='|H';
+for(var i=0;i<rawHarmonies.length;i++){
+var rh=rawHarmonies[i];
+k +=rh.harmIdx + ',' + rh.seqPulse + ',' + rh.sym + ',' + rh.fifths + ';';
+}
+k +='|N';
+var nLen=notes?notes.length:0;
+for(var ni=0;ni<nLen;ni++){
+var n=notes[ni];
+k +=n.seqPulse + ',' + n.durPulses + ',' + n.midi + ';';
+}
+return k;
+}
+var dpRowA=new Float64Array(64);
+var dpRowB=new Float64Array(64);
+var dpBackPool=new Int32Array(2048);
+var dpBackOffs=new Int32Array(128);
 function solvePhraseSATB(rawHarmonies,notes,totalPulses,prevPhraseSATB){
 if(!rawHarmonies||!rawHarmonies.length)return[];
-var specs=rawHarmonies.map(function(rh,i){
-var nextP=(i + 1<rawHarmonies.length)?rawHarmonies[i + 1].seqPulse:totalPulses;
+var cacheKey=buildSatbCacheKey(rawHarmonies,notes,totalPulses,prevPhraseSATB);
+var cached=satbSolveCache.get(cacheKey);
+if(cached!==undefined)return cloneSATBHarmonies(cached);
+var nCount=notes?notes.length:0;
+var hCount=rawHarmonies.length;
+var specs=new Array(hCount);
+var maxCLen=0;
+var totalBackSlots=0;
+for(var i=0;i<hCount;i++){
+var rh=rawHarmonies[i];
+var nextP=(i + 1<hCount)?rawHarmonies[i + 1].seqPulse:totalPulses;
 var durPulses=Math.max(0.5,nextP - rh.seqPulse);
 var parsed=parseChordSymbol(rh.sym);
 var sopranoMidi=null;
-for(var k=0;k<notes.length;k++){
+for(var k=0;k<nCount;k++){
 var n=notes[k];
 if(n.seqPulse<=rh.seqPulse + 0.01&&(n.seqPulse + n.durPulses)>rh.seqPulse + 0.01){
 sopranoMidi=n.midi;
 break;
 }
 }
-if(sopranoMidi===null&&notes.length){
+if(sopranoMidi===null&&nCount){
 var bestDist=Infinity;
-for(var k2=0;k2<notes.length;k2++){
+for(var k2=0;k2<nCount;k2++){
 var d=Math.abs(notes[k2].seqPulse - rh.seqPulse);
 if(d<bestDist){bestDist=d;sopranoMidi=notes[k2].midi;}
 }
@@ -1694,8 +2085,8 @@ if(d<bestDist){bestDist=d;sopranoMidi=notes[k2].midi;}
 if(sopranoMidi===null)sopranoMidi=67;
 var isCadentialDom=false;
 var canSuspend43=false;
-if(rawHarmonies.length>=2&&i===rawHarmonies.length - 2){
-var finalParsed=parseChordSymbol(rawHarmonies[rawHarmonies.length - 1].sym);
+if(hCount>=2&&i===hCount - 2){
+var finalParsed=parseChordSymbol(rawHarmonies[hCount - 1].sym);
 if(parsed&&finalParsed){
 var rootUp5=(parsed.rootPc - finalParsed.rootPc + 12)% 12===7;
 var isMajorDom=!parsed.suffix||parsed.suffix==='7'||parsed.suffix==='sus4'||parsed.suffix==='7sus4';
@@ -1709,7 +2100,7 @@ var sus4Pc=(parsed.rootPc + 5)% 12;
 var maj3Pc=(parsed.rootPc + 4)% 12;
 var midP=rh.seqPulse + durPulses*0.5;
 var melClash=false;
-for(var k3=0;k3<notes.length;k3++){
+for(var k3=0;k3<nCount;k3++){
 var nn=notes[k3];
 if(nn.seqPulse<midP - 0.01&&(nn.seqPulse + nn.durPulses)>rh.seqPulse + 0.01){
 var mPc=((nn.midi % 12)+ 12)% 12;
@@ -1722,55 +2113,212 @@ if(!melClash)canSuspend43=true;
 var spec=analyzeChoraleChord(parsed,{
 isCadentialDom:isCadentialDom,
 canSuspend43:canSuspend43,
-isFinalHarm:i===rawHarmonies.length - 1
+isFinalHarm:i===hCount - 1
 });
-var cands=enumerateSATBCandidates(spec,sopranoMidi);
-return{
+var flat=enumerateSATBFlat(spec,sopranoMidi);
+if(flat.len>maxCLen)maxCLen=flat.len;
+totalBackSlots +=flat.len;
+specs[i]={
 harmIdx:rh.harmIdx,seqPulse:rh.seqPulse,sym:rh.sym,fifths:rh.fifths,
-durPulses:durPulses,sopranoMidi:sopranoMidi,spec:spec,cands:cands
+durPulses:durPulses,sopranoMidi:sopranoMidi,spec:spec,flat:flat
 };
-});
-var dpCosts=[];
-var dpBack=[];
-for(var i=0;i<specs.length;i++){
-var cands=specs[i].cands;
-var costs=new Array(cands.length);
-var back=new Array(cands.length);
-if(i===0){
-for(var c=0;c<cands.length;c++){
-var initCost=cands[c].staticScore;
-if(prevPhraseSATB)initCost +=satbTransitionCost(prevPhraseSATB,cands[c],null)*0.6;
-costs[c]=initCost;
-back[c]=-1;
+}
+if(maxCLen>dpRowA.length){
+var newCap=Math.max(maxCLen,dpRowA.length*2);
+dpRowA=new Float64Array(newCap);
+dpRowB=new Float64Array(newCap);
+}
+if(totalBackSlots>dpBackPool.length){
+dpBackPool=new Int32Array(Math.max(totalBackSlots,dpBackPool.length*2));
+}
+if(hCount>dpBackOffs.length){
+dpBackOffs=new Int32Array(Math.max(hCount,dpBackOffs.length*2));
+}
+var prevCosts=dpRowA;
+var costs=dpRowB;
+var backWrite=0;
+var prevFlat,currFlat;
+for(var si=0;si<hCount;si++){
+currFlat=specs[si].flat;
+var cLen=currFlat.len;
+var cB=currFlat.bass,cT=currFlat.tenor,cA=currFlat.alto,cScore=currFlat.score;
+var currS=currFlat.s;
+dpBackOffs[si]=backWrite;
+if(si===0){
+if(prevPhraseSATB&&prevPhraseSATB.voices){
+var pv0=prevPhraseSATB.voices[0],pv1=prevPhraseSATB.voices[1],pv2=prevPhraseSATB.voices[2],pv3=prevPhraseSATB.voices[3];
+var pt1=pv1 - pv0;if(pt1<0)pt1=-pt1;var pm01_0=pt1 % 12;if(pm01_0!==0&&pm01_0!==7)pm01_0=-1;
+var pt2=pv2 - pv0;if(pt2<0)pt2=-pt2;var pm02_0=pt2 % 12;if(pm02_0!==0&&pm02_0!==7)pm02_0=-1;
+var pt3=pv3 - pv0;if(pt3<0)pt3=-pt3;var pm03_0=pt3 % 12;var prevO0=pm03_0;if(pm03_0!==0&&pm03_0!==7)pm03_0=-1;
+var pt4=pv2 - pv1;if(pt4<0)pt4=-pt4;var pm12_0=pt4 % 12;if(pm12_0!==0&&pm12_0!==7)pm12_0=-1;
+var pt5=pv3 - pv1;if(pt5<0)pt5=-pt5;var pm13_0=pt5 % 12;if(pm13_0!==0&&pm13_0!==7)pm13_0=-1;
+var pt6=pv3 - pv2;if(pt6<0)pt6=-pt6;var pm23_0=pt6 % 12;if(pm23_0!==0&&pm23_0!==7)pm23_0=-1;
+var dS0=currS - pv3;
+var dS0Zero=dS0===0,dS0Pos=dS0>0,dS0Neg=dS0<0,dS0Leap=dS0>2||dS0<-2;
+for(var ci=0;ci<cLen;ci++){
+var cb0=cB[ci],ct0=cT[ci],ca0=cA[ci];
+var dd0=cb0 - pv0,dd1=ct0 - pv1,dd2=ca0 - pv2;
+var par0=false,cd0;
+if(pm01_0>=0&&dd0!==0&&dd1!==0&&dd0*dd1>0){cd0=ct0 - cb0;if(cd0<0)cd0=-cd0;if(cd0 % 12===pm01_0)par0=true;}
+if(!par0&&pm02_0>=0&&dd0!==0&&dd2!==0&&dd0*dd2>0){cd0=ca0 - cb0;if(cd0<0)cd0=-cd0;if(cd0 % 12===pm02_0)par0=true;}
+if(!par0&&!dS0Zero&&pm03_0>=0&&dd0!==0&&(dS0Pos?dd0>0:dd0<0)){cd0=currS - cb0;if(cd0<0)cd0=-cd0;if(cd0 % 12===pm03_0)par0=true;}
+if(!par0&&pm12_0>=0&&dd1!==0&&dd2!==0&&dd1*dd2>0){cd0=ca0 - ct0;if(cd0<0)cd0=-cd0;if(cd0 % 12===pm12_0)par0=true;}
+if(!par0&&!dS0Zero&&pm13_0>=0&&dd1!==0&&(dS0Pos?dd1>0:dd1<0)){cd0=currS - ct0;if(cd0<0)cd0=-cd0;if(cd0 % 12===pm13_0)par0=true;}
+if(!par0&&!dS0Zero&&pm23_0>=0&&dd2!==0&&(dS0Pos?dd2>0:dd2<0)){cd0=currS - ca0;if(cd0<0)cd0=-cd0;if(cd0 % 12===pm23_0)par0=true;}
+var tr0;
+if(par0){tr0=100000;}else{
+tr0=0;
+if(ct0>pv2||ca0<pv1||cb0>=pv1||ct0<=pv0)tr0 +=18.0;
+var mv1=dd1<0?-dd1:dd1;
+if(mv1===0)tr0 -=2.4;else if(mv1<=2)tr0 +=0.35*mv1;else if(mv1<=4)tr0 +=2.2 +(mv1 - 2)*0.9;else tr0 +=5.5 +(mv1 - 4)*1.8;
+var mv2=dd2<0?-dd2:dd2;
+if(mv2===0)tr0 -=2.4;else if(mv2<=2)tr0 +=0.35*mv2;else if(mv2<=4)tr0 +=2.2 +(mv2 - 2)*0.9;else tr0 +=5.5 +(mv2 - 4)*1.8;
+var bmv=dd0<0?-dd0:dd0;
+if(bmv===0)tr0 -=0.8;else if(bmv<=2)tr0 +=0.25;else if(bmv===5||bmv===7||bmv===12)tr0 +=0.7;else if(bmv<=4)tr0 +=0.9;else tr0 +=3.5 +(bmv - 5)*0.8;
+if(dd0!==0&&!dS0Zero){
+var ctr0=dS0Neg?dd0>0:dd0<0;
+var od0=currS - cb0;if(od0<0)od0=-od0;var om0=od0 % 12;
+if(ctr0){tr0 -=2.6;if((prevO0===0&&om0===0)||(prevO0===7&&om0===7))tr0 +=12.0;}
+else{tr0 +=1.6;if((om0===0||om0===7)&&dS0Leap)tr0 +=9.5;}
+}
+}
+costs[ci]=cScore[ci]+ tr0*0.6;
+dpBackPool[backWrite + ci]=-1;
 }
 }else{
-var prevCands=specs[i - 1].cands;
-var prevCosts=dpCosts[i - 1];
-for(var c2=0;c2<cands.length;c2++){
-var bestVal=Infinity,bestPrev=0;
-for(var p=0;p<prevCands.length;p++){
-var total=prevCosts[p]+ cands[c2].staticScore + satbTransitionCost(prevCands[p],cands[c2],specs[i - 1].spec);
-if(total<bestVal){bestVal=total;bestPrev=p;}
-}
-costs[c2]=bestVal;
-back[c2]=bestPrev;
+for(var ci0=0;ci0<cLen;ci0++){
+costs[ci0]=cScore[ci0];
+dpBackPool[backWrite + ci0]=-1;
 }
 }
-dpCosts.push(costs);
-dpBack.push(back);
+}else{
+for(var ciInit=0;ciInit<cLen;ciInit++){
+costs[ciInit]=Infinity;
+dpBackPool[backWrite + ciInit]=0;
 }
-var chosen=new Array(specs.length);
+prevFlat=specs[si - 1].flat;
+var prevSpec=specs[si - 1].spec;
+var pLen=prevFlat.len;
+var pB=prevFlat.bass,pT=prevFlat.tenor,pA=prevFlat.alto;
+var pTPc=prevFlat.tPc,pAPc=prevFlat.aPc;
+var prevS=prevFlat.s;
+var dS=currS - prevS;
+var dSZero=dS===0;
+var dSPos=dS>0;
+var dSNeg=dS<0;
+var dSLeap=dS>2||dS<-2;
+var pIsV7=Boolean(prevSpec&&prevSpec.cadenceType==='V7'&&prevSpec.seventhPc!==null);
+var pSevPc=pIsV7?prevSpec.seventhPc:-1;
+var pThirdPc=pIsV7?prevSpec.thirdPc:-1;
+for(var p=0;p<pLen;p++){
+var pCost=prevCosts[p];
+var p0=pB[p],p1=pT[p],p2=pA[p],p3=prevS;
+var t1=p1 - p0;if(t1<0)t1=-t1;var pm01=t1 % 12;if(pm01!==0&&pm01!==7)pm01=-1;
+var t2=p2 - p0;if(t2<0)t2=-t2;var pm02=t2 % 12;if(pm02!==0&&pm02!==7)pm02=-1;
+var t3=p3 - p0;if(t3<0)t3=-t3;var pm03=t3 % 12;var prevOuter=pm03;if(pm03!==0&&pm03!==7)pm03=-1;
+var t4=p2 - p1;if(t4<0)t4=-t4;var pm12=t4 % 12;if(pm12!==0&&pm12!==7)pm12=-1;
+var t5=p3 - p1;if(t5<0)t5=-t5;var pm13=t5 % 12;if(pm13!==0&&pm13!==7)pm13=-1;
+var t6=p3 - p2;if(t6<0)t6=-t6;var pm23=t6 % 12;if(pm23!==0&&pm23!==7)pm23=-1;
+var p1Sev=pIsV7&&pTPc[p]===pSevPc;
+var p1Third=pIsV7&&!p1Sev&&pTPc[p]===pThirdPc;
+var p2Sev=pIsV7&&pAPc[p]===pSevPc;
+var p2Third=pIsV7&&!p2Sev&&pAPc[p]===pThirdPc;
+for(var c2=0;c2<cLen;c2++){
+var base=pCost + cScore[c2];
+var bestCur=costs[c2];
+if(base - 17.0>=bestCur)continue;
+var c0=cB[c2],c1=cT[c2],c2v=cA[c2];
+var d0=c0 - p0;
+var d1=c1 - p1;
+var d2=c2v - p2;
+var par=false;
+var cd;
+if(pm01>=0&&d0!==0&&d1!==0&&d0*d1>0){
+cd=c1 - c0;if(cd<0)cd=-cd;if(cd % 12===pm01)par=true;
+}
+if(!par&&pm02>=0&&d0!==0&&d2!==0&&d0*d2>0){
+cd=c2v - c0;if(cd<0)cd=-cd;if(cd % 12===pm02)par=true;
+}
+if(!par&&!dSZero&&pm03>=0&&d0!==0&&(dSPos?d0>0:d0<0)){
+cd=currS - c0;if(cd<0)cd=-cd;if(cd % 12===pm03)par=true;
+}
+if(!par&&pm12>=0&&d1!==0&&d2!==0&&d1*d2>0){
+cd=c2v - c1;if(cd<0)cd=-cd;if(cd % 12===pm12)par=true;
+}
+if(!par&&!dSZero&&pm13>=0&&d1!==0&&(dSPos?d1>0:d1<0)){
+cd=currS - c1;if(cd<0)cd=-cd;if(cd % 12===pm13)par=true;
+}
+if(!par&&!dSZero&&pm23>=0&&d2!==0&&(dSPos?d2>0:d2<0)){
+cd=currS - c2v;if(cd<0)cd=-cd;if(cd % 12===pm23)par=true;
+}
+var trans;
+if(par){
+trans=100000;
+}else{
+trans=0;
+if(c1>p2||c2v<p1||c0>=p1||c1<=p0)trans +=18.0;
+var m1=d1<0?-d1:d1;
+if(m1===0)trans -=2.4;
+else if(m1<=2)trans +=0.35*m1;
+else if(m1<=4)trans +=2.2 +(m1 - 2)*0.9;
+else trans +=5.5 +(m1 - 4)*1.8;
+var m2=d2<0?-d2:d2;
+if(m2===0)trans -=2.4;
+else if(m2<=2)trans +=0.35*m2;
+else if(m2<=4)trans +=2.2 +(m2 - 2)*0.9;
+else trans +=5.5 +(m2 - 4)*1.8;
+var bMove=d0<0?-d0:d0;
+if(bMove===0)trans -=0.8;
+else if(bMove<=2)trans +=0.25;
+else if(bMove===5||bMove===7||bMove===12)trans +=0.7;
+else if(bMove<=4)trans +=0.9;
+else trans +=3.5 +(bMove - 5)*0.8;
+if(d0!==0&&!dSZero){
+var contrary=dSNeg?d0>0:d0<0;
+var outerDiff=currS - c0;if(outerDiff<0)outerDiff=-outerDiff;
+var outerMod=outerDiff % 12;
+if(contrary){
+trans -=2.6;
+if((prevOuter===0&&outerMod===0)||(prevOuter===7&&outerMod===7))trans +=12.0;
+}else{
+trans +=1.6;
+if((outerMod===0||outerMod===7)&&dSLeap)trans +=9.5;
+}
+}
+if(pIsV7){
+if(p1Sev){if(d1===-1||d1===-2)trans -=4.2;else trans +=6.0;}
+else if(p1Third&&d1===1)trans -=2.6;
+if(p2Sev){if(d2===-1||d2===-2)trans -=4.2;else trans +=6.0;}
+else if(p2Third&&d2===1)trans -=2.6;
+}
+}
+var total=base + trans;
+if(total<bestCur){
+costs[c2]=total;
+dpBackPool[backWrite + c2]=p;
+}
+}
+}
+}
+backWrite +=cLen;
+var tmpRow=prevCosts;
+prevCosts=costs;
+costs=tmpRow;
+}
+var chosen=new Array(hCount);
 var lastIdx=0;
-var finalRow=dpCosts[specs.length - 1];
-for(var c3=1;c3<finalRow.length;c3++){
-if(finalRow[c3]<finalRow[lastIdx])lastIdx=c3;
+var finalLen=specs[hCount - 1].flat.len;
+for(var c3=1;c3<finalLen;c3++){
+if(prevCosts[c3]<prevCosts[lastIdx])lastIdx=c3;
 }
-for(var i2=specs.length - 1;i2>=0;i2--){
-chosen[i2]=specs[i2].cands[lastIdx];
-lastIdx=dpBack[i2][lastIdx];
+for(var i2=hCount - 1;i2>=0;i2--){
+chosen[i2]=flatCandToObject(specs[i2].flat,lastIdx);
+lastIdx=dpBackPool[dpBackOffs[i2]+ lastIdx];
 }
-return specs.map(function(sp,idx){
-var ch=chosen[idx];
+var result=new Array(hCount);
+for(var r=0;r<hCount;r++){
+var sp=specs[r];
+var ch=chosen[r];
 var suspension=null;
 if(sp.spec.cadenceType==='sus4-3'){
 var thirdPc=sp.spec.thirdPc;
@@ -1783,14 +2331,16 @@ suspension={voice:susVoice,fromMidi:toMidi + 1,toMidi:toMidi,resolvePulse:sp.seq
 sp.spec.cadenceType='V7';
 }
 }
-return{
+result[r]={
 harmIdx:sp.harmIdx,seqPulse:sp.seqPulse,durPulses:sp.durPulses,sym:sp.sym,fifths:sp.fifths,
 cadenceType:sp.spec.cadenceType,spec:sp.spec,voices:ch.voices,
 bassMidi:ch.bassMidi,tenorMidi:ch.tenorMidi,altoMidi:ch.altoMidi,sopranoMidi:ch.sopranoMidi,
 upperNotes:[ch.tenorMidi,ch.altoMidi],midiNotes:[ch.bassMidi,ch.tenorMidi,ch.altoMidi],
 suspension:suspension,cand:ch
 };
-});
+}
+satbSolveCache.set(cacheKey,result);
+return cloneSATBHarmonies(result);
 }
 function buildChordVoicing(sym,options){
 var o=options||{};
@@ -1840,7 +2390,54 @@ return cand;
 }
 return null;
 }
+function cloneAccompEvents(list){
+var out=new Array(list.length);
+for(var i=0;i<list.length;i++){
+var ev=list[i];
+var vs=ev.voices||[];
+var cVs=new Array(vs.length);
+for(var j=0;j<vs.length;j++){
+var v=vs[j];
+var cv={voice:v.voice,midi:v.midi};
+if(v.durPulses!==undefined)cv.durPulses=v.durPulses;
+if(v.humanSharedMs!==undefined)cv.humanSharedMs=v.humanSharedMs;
+if(v.humanRollMs!==undefined)cv.humanRollMs=v.humanRollMs;
+if(v.humanTotalMs!==undefined)cv.humanTotalMs=v.humanTotalMs;
+if(v.humanDurFactor!==undefined)cv.humanDurFactor=v.humanDurFactor;
+if(v.humanVelDelta!==undefined)cv.humanVelDelta=v.humanVelDelta;
+cVs[j]=cv;
+}
+out[i]={
+harmIdx:ev.harmIdx,seqPulse:ev.seqPulse,durPulses:ev.durPulses,
+voices:cVs,notes:ev.notes?ev.notes.slice():[],
+isChordChange:ev.isChordChange,isFinalHarm:ev.isFinalHarm,kind:ev.kind
+};
+}
+return out;
+}
+function buildAccompCacheKey(harmonies,notes,hDef){
+var k=(hDef?(hDef.fifths||0):0)+ '|H';
+for(var i=0;i<harmonies.length;i++){
+var h=harmonies[i];
+k +=h.harmIdx + ',' + h.seqPulse + ',' + h.durPulses + ',' +(h.fifths||0)+ ',' + h.bassMidi + ',' + h.tenorMidi + ',' + h.altoMidi + ',' + h.sopranoMidi + ',';
+if(h.suspension){
+k +=h.suspension.voice + ':' + h.suspension.fromMidi + ':' + h.suspension.toMidi + ':' + h.suspension.resolvePulse;
+}
+k +=';';
+}
+k +='|N';
+var nLen=notes?notes.length:0;
+for(var ni=0;ni<nLen;ni++){
+var n=notes[ni];
+k +=n.seqPulse + ',' + n.durPulses + ',' + n.midi + ';';
+}
+return k;
+}
 function buildPhraseAccompaniment(harmonies,notes,hDef){
+if(!harmonies||!harmonies.length)return[];
+var cacheKey=buildAccompCacheKey(harmonies,notes,hDef);
+var cached=accompBuildCache.get(cacheKey);
+if(cached!==undefined)return cloneAccompEvents(cached);
 var events=[];
 var lastPassingIdx=-2;
 for(var i=0;i<harmonies.length;i++){
@@ -1904,22 +2501,24 @@ var onsetVoices=[
 ];
 events.push({
 harmIdx:h.harmIdx,seqPulse:h.seqPulse,durPulses:h.durPulses,
-voices:onsetVoices,notes:onsetVoices.map(function(v){return v.midi;}),
+voices:onsetVoices,notes:[bassMidiOnset,tenorMidiOnset,altoMidiOnset],
 isChordChange:true,isFinalHarm:isFinalHarm,kind:'chorale'
 });
 }
 events.sort(function(a,b){return a.seqPulse - b.seqPulse;});
-return events;
+accompBuildCache.set(cacheKey,events);
+return cloneAccompEvents(events);
 }
 function harmonyXml(sym){
-var info=buildChordVoicing(sym);
+var info=parseChordSymbol(sym);
 if(!info)return '';
 var x='<harmony><root><root-step>' + info.rootStep + '</root-step>';
 if(info.rootAlter)x +='<root-alter>' + info.rootAlter + '</root-alter>';
 x +='</root><kind text="' + escXml(info.suffix)+ '">' +(KIND_MAP[info.suffix]||'major')+ '</kind>';
 if(info.bass){
 var bs=info.bass[0].toUpperCase();
-var ba=info.bass.slice(1).startsWith('#')?1:(info.bass.slice(1).startsWith('b')?-1:0);
+var bRest=info.bass.slice(1);
+var ba=bRest.startsWith('#')?1:(bRest.startsWith('b')?-1:0);
 x +='<bass><bass-step>' + bs + '</bass-step>' +(ba?'<bass-alter>' + ba + '</bass-alter>':'')+ '</bass>';
 }
 return x + '</harmony>';
@@ -1936,8 +2535,74 @@ out.push(i);
 });
 return out;
 }
+var NOTE_FLAG_BITS={
+ts:1,te:2,tb:4,up:8,down:16,
+bb:32,bc:64,be:128,b2b:256,b2e:512,
+ssa:1024,ssb:2048,se:4096,tupS:8192,tupE:16384,ferm:32768
+};
+function parseNoteFlags(flagsS){
+if(!flagsS)return 0;
+var mask=0;
+var len=flagsS.length;
+var i=0;
+while(i<len){
+while(i<len&&flagsS.charCodeAt(i)<=32)i++;
+if(i>=len)break;
+var start=i;
+while(i<len&&flagsS.charCodeAt(i)>32)i++;
+var bit=NOTE_FLAG_BITS[flagsS.slice(start,i)];
+if(bit)mask|=bit;
+}
+return mask;
+}
+function cloneCompiledPhrase(c){
+var notes=c.notes;
+var cNotes=new Array(notes.length);
+for(var i=0;i<notes.length;i++){
+var n=notes[i];
+cNotes[i]={
+noteIdx:n.noteIdx,midi:n.midi,origMidi:n.origMidi,step:n.step,alter:n.alter,octave:n.octave,
+noteType:n.noteType,seqPulse:n.seqPulse,beatInBar:n.beatInBar,isPickupBar:n.isPickupBar,
+durPulses:n.durPulses,playDurPulses:n.playDurPulses,isTieStop:n.isTieStop,rawLyric:n.rawLyric,
+isSlurCont:n.isSlurCont,sylTokenIdx:n.sylTokenIdx,
+humanSharedMs:n.humanSharedMs,humanRollMs:n.humanRollMs,humanTotalMs:n.humanTotalMs,
+humanDurFactor:n.humanDurFactor,humanVelDelta:n.humanVelDelta
+};
+}
+var toks=c.sylTokens;
+var cToks=new Array(toks.length);
+for(var j=0;j<toks.length;j++){
+var tk=toks[j];
+cToks[j]={text:tk.text,joinPrev:tk.joinPrev,endsHyphen:tk.endsHyphen};
+}
+return{
+cacheKey:c.cacheKey,
+hymnKey:c.hymnKey,phraseIdx:c.phraseIdx,stanzaIdx:c.stanzaIdx,transposeSemitones:c.transposeSemitones,
+keyFifths:c.keyFifths,keyName:c.keyName,
+xml:c.xml,notes:cNotes,
+harmonies:cloneSATBHarmonies(c.harmonies),
+accompEvents:cloneAccompEvents(c.accompEvents),
+lastSATB:cloneSATBCand(c.lastSATB),
+sylTokens:cToks,
+lineText:c.lineText,
+totalPulses:c.totalPulses,
+minMidi:c.minMidi,maxMidi:c.maxMidi
+};
+}
+function copyKeyMap(km){
+return{C:km.C,D:km.D,E:km.E,F:km.F,G:km.G,A:km.A,B:km.B};
+}
 function compilePhraseData(hymnDef,hymnKey,phraseIdx,stanzaIdx,prevPhraseSATB,transposeSemitones){
 var tSemi=Math.max(-6,Math.min(6,Math.round(Number(transposeSemitones)||0)));
+var defId=getHymnDefId(hymnDef);
+var prevKey=(prevPhraseSATB&&prevPhraseSATB.voices)
+?(prevPhraseSATB.voices[0]+ ',' + prevPhraseSATB.voices[1]+ ',' + prevPhraseSATB.voices[2]+ ',' + prevPhraseSATB.voices[3])
+:'N';
+var lruKey=defId>0?(defId + '|' + hymnKey + '|' + phraseIdx + '|' + stanzaIdx + '|t' + tSemi + '|p' + prevKey):null;
+if(lruKey){
+var cached=compilePhraseCache.get(lruKey);
+if(cached!==undefined)return cloneCompiledPhrase(cached);
+}
 var ph=hymnDef.phrases[phraseIdx];
 var lyrics=ph.lyrics[stanzaIdx]||[];
 var hasAmen=Boolean(ph.amenMeasure&&stanzaIdx===hymnDef.stanzaNums.length - 1);
@@ -1973,7 +2638,8 @@ var openTieRec=null;
 var satbNotesRaw=[];
 var hasComposedSATB=false;
 var openSatbTies={};
-measures.forEach(function(m,mIdx){
+for(var mIdx=0;mIdx<measures.length;mIdx++){
+var m=measures[mIdx];
 var mOrigFifths=(m.fifths!==undefined)?m.fifths:curOrigFifths;
 var mFifths=tSemi?transposeFifths(mOrigFifths,tSemi):mOrigFifths;
 var mBeats=(m.beats!==undefined)?m.beats:curBeats;
@@ -1991,30 +2657,31 @@ transKmap=makeKeyMap(curFifths);
 curBeats=mBeats;
 curBeatType=mBeatType;
 curTimeSym=mTimeSym;
-var origBarAlter=Object.assign({},origKmap);
-var transBarAlter=Object.assign({},transKmap);
+var origBarAlter=copyKeyMap(origKmap);
+var transBarAlter=tSemi!==0?copyKeyMap(transKmap):null;
 var barPulseCursor=0;
 var isPickupBar=Boolean(m.implicit&&mIdx===0);
 var mStartPulse=cursorPulses;
 if(Array.isArray(m.satb)){
 hasComposedSATB=true;
-m.satb.forEach(function(sv){
+for(var svi=0;svi<m.satb.length;svi++){
+var sv=m.satb[svi];
 var vName=sv[0]===0?'bass':(sv[0]===1?'tenor':'alto');
 var sPulse=mStartPulse + sv[1]*mPulseScale;
 var dPulses=sv[2]*mPulseScale;
-var midi=sv[3]+ tSemi;
+var midiS=sv[3]+ tSemi;
 var tieMask=sv[4]||0;
 var isTieStart=Boolean(tieMask&1);
 var isTieStop=Boolean(tieMask&2);
-if(isTieStop&&openSatbTies[vName]&&openSatbTies[vName].midi===midi){
+if(isTieStop&&openSatbTies[vName]&&openSatbTies[vName].midi===midiS){
 openSatbTies[vName].durPulses +=dPulses;
 if(!isTieStart)openSatbTies[vName]=null;
 }else{
-var recS={voice:vName,seqPulse:sPulse,durPulses:dPulses,midi:midi};
+var recS={voice:vName,seqPulse:sPulse,durPulses:dPulses,midi:midiS};
 satbNotesRaw.push(recS);
 openSatbTies[vName]=isTieStart?recS:null;
 }
-});
+}
 }
 xml +='<measure number="' +(mIdx + 1)+ '"' +(m.implicit?' implicit="yes"':'')+ '>';
 if(mIdx===0){
@@ -2035,16 +2702,16 @@ xml +='<direction placement="above"><direction-type><words font-style="italic" f
 for(var ni=0;ni<m.notes.length;ni++){
 var ev=m.notes[ni];
 var pitchS=ev[0],durS=ev[1],chordS=ev[2],flagsS=ev[3];
-var flags=new Set((flagsS||'').split(/\s+/).filter(Boolean));
+var fMask=parseNoteFlags(flagsS);
 var durDiv=TYPE_TO_DIV[durS];
 var durPulses=(durDiv / 12)*mPulseScale;
 var startPulse=cursorPulses;
 var beatInBar=barPulseCursor;
 cursorPulses +=durPulses;
 barPulseCursor +=durPulses;
-var isTriplet=durS.endsWith('3');
-var baseType=isTriplet?durS.slice(0,-1):durS.replace('.','');
-var hasDot=durS.endsWith('.');
+var isTriplet=durS.charCodeAt(durS.length - 1)===51;
+var hasDot=durS.charCodeAt(durS.length - 1)===46;
+var baseType=isTriplet?durS.slice(0,-1):(hasDot?durS.slice(0,-1):durS);
 var tmod=isTriplet?'<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>':'';
 if(chordS){
 var tChordS=tSemi?transposeChordSym(chordS,tSemi,curFifths<0):chordS;
@@ -2062,17 +2729,18 @@ var origStep=pitchS[0];
 var rest=pitchS.slice(1);
 var origAlt=origBarAlter[origStep];
 var origExplicit=null;
-if(rest.startsWith('#')){
+var ch1=rest.charCodeAt(0);
+if(ch1===35){
 origAlt=1;
 if(origBarAlter[origStep]!==1)origExplicit='sharp';
 origBarAlter[origStep]=1;
 rest=rest.slice(1);
-}else if(rest.startsWith('b')){
+}else if(ch1===98){
 origAlt=-1;
 if(origBarAlter[origStep]!==-1)origExplicit='flat';
 origBarAlter[origStep]=-1;
 rest=rest.slice(1);
-}else if(rest.startsWith('n')){
+}else if(ch1===110){
 origAlt=0;
 if(origBarAlter[origStep]!==0)origExplicit='natural';
 origBarAlter[origStep]=0;
@@ -2094,31 +2762,31 @@ transBarAlter[step]=alter;
 }
 }
 var lyrRaw=lyrics[lyrPtr++]||'';
-var tieStart=flags.has('ts')||flags.has('tb');
-var tieStop=flags.has('te')||flags.has('tb');
+var tieStart=Boolean(fMask&5);
+var tieStop=Boolean(fMask&6);
 xml +='<note><pitch><step>' + step + '</step>' +(alter?'<alter>' + alter + '</alter>':'')+ '<octave>' + octave + '</octave></pitch>';
 xml +='<duration>' + durDiv + '</duration>';
 if(tieStop)xml +='<tie type="stop"/>';
 if(tieStart)xml +='<tie type="start"/>';
 xml +='<voice>1</voice><type>' + baseType + '</type>' +(hasDot?'<dot/>':'')+ tmod;
 if(explicitAcc)xml +='<accidental>' + explicitAcc + '</accidental>';
-if(flags.has('up'))xml +='<stem>up</stem>';
-else if(flags.has('down'))xml +='<stem>down</stem>';
-if(flags.has('bb'))xml +='<beam number="1">begin</beam>';
-else if(flags.has('bc'))xml +='<beam number="1">continue</beam>';
-else if(flags.has('be'))xml +='<beam number="1">end</beam>';
-if(flags.has('b2b'))xml +='<beam number="2">begin</beam>';
-else if(flags.has('b2e'))xml +='<beam number="2">end</beam>';
-if(tieStart||tieStop||flags.has('ssa')||flags.has('ssb')||flags.has('se')||flags.has('tupS')||flags.has('tupE')||flags.has('ferm')){
+if(fMask&8)xml +='<stem>up</stem>';
+else if(fMask&16)xml +='<stem>down</stem>';
+if(fMask&32)xml +='<beam number="1">begin</beam>';
+else if(fMask&64)xml +='<beam number="1">continue</beam>';
+else if(fMask&128)xml +='<beam number="1">end</beam>';
+if(fMask&256)xml +='<beam number="2">begin</beam>';
+else if(fMask&512)xml +='<beam number="2">end</beam>';
+if(fMask&(7|1024|2048|4096|8192|16384|32768)){
 xml +='<notations>';
 if(tieStop)xml +='<tied type="stop"/>';
 if(tieStart)xml +='<tied type="start"/>';
-if(flags.has('ssa'))xml +='<slur type="start" number="1" placement="above"/>';
-if(flags.has('ssb'))xml +='<slur type="start" number="1" placement="below"/>';
-if(flags.has('se'))xml +='<slur type="stop" number="1"/>';
-if(flags.has('tupS'))xml +='<tuplet type="start" bracket="yes"/>';
-if(flags.has('tupE'))xml +='<tuplet type="stop"/>';
-if(flags.has('ferm'))xml +='<fermata type="upright"/>';
+if(fMask&1024)xml +='<slur type="start" number="1" placement="above"/>';
+if(fMask&2048)xml +='<slur type="start" number="1" placement="below"/>';
+if(fMask&4096)xml +='<slur type="stop" number="1"/>';
+if(fMask&8192)xml +='<tuplet type="start" bracket="yes"/>';
+if(fMask&16384)xml +='<tuplet type="stop"/>';
+if(fMask&32768)xml +='<fermata type="upright"/>';
 xml +='</notations>';
 }
 if(lyrRaw){
@@ -2148,66 +2816,92 @@ if(m.barline){
 xml +='<barline location="right"><bar-style>' + m.barline + '</bar-style></barline>';
 }
 xml +='</measure>';
-});
+}
 xml +='</part></score-partwise>';
 var sylTokens=[];
 var currentOwner=-1;
-notes.forEach(function(n){
-if(n.rawLyric){
-var startsH=n.rawLyric.startsWith('-');
-var endsH=n.rawLyric.endsWith('-');
-var clean=n.rawLyric.replace(/^-+|-+$/g,'').replace(/\u203f/g,' ');
+for(var nsi=0;nsi<notes.length;nsi++){
+var ns=notes[nsi];
+if(ns.rawLyric){
+var startsH=ns.rawLyric.startsWith('-');
+var endsH=ns.rawLyric.endsWith('-');
+var clean=ns.rawLyric.replace(/^-+|-+$/g,'').replace(/\u203f/g,' ');
 currentOwner=sylTokens.length;
 sylTokens.push({text:clean,joinPrev:startsH,endsHyphen:endsH});
 }
-n.sylTokenIdx=currentOwner;
-});
+ns.sylTokenIdx=currentOwner;
+}
 var harmonies=solvePhraseSATB(rawHarmonies,notes,cursorPulses,prevPhraseSATB);
 var lastSATB=harmonies.length?harmonies[harmonies.length - 1].cand:prevPhraseSATB;
 var accompEvents;
 if(hasComposedSATB&&satbNotesRaw.length){
-var satbGroups=new Map();
-satbNotesRaw.forEach(function(sn){
+var sortedGroups=[];
+var lastSG=null;
+var sgCount=0;
+for(var sni=0;sni<satbNotesRaw.length;sni++){
+var sn=satbNotesRaw[sni];
 var gKey=Math.round(sn.seqPulse*1000);
-var g=satbGroups.get(gKey);
+var g=(lastSG&&lastSG.k===gKey)?lastSG:null;
 if(!g){
-g={seqPulse:sn.seqPulse,voices:[]};
-satbGroups.set(gKey,g);
+for(var sfi=sgCount - 1;sfi>=0;sfi--){
+if(sortedGroups[sfi].k===gKey){g=sortedGroups[sfi];break;}
+}
+if(!g){
+g={k:gKey,seqPulse:sn.seqPulse,voices:[]};
+sortedGroups.push(g);
+sgCount++;
+}
+lastSG=g;
 }
 g.voices.push({voice:sn.voice,midi:sn.midi,durPulses:sn.durPulses});
-});
-var sortedGroups=Array.from(satbGroups.values()).sort(function(a,b){return a.seqPulse - b.seqPulse;});
+}
+var sgNeedSort=false;
+for(var ssi=1;ssi<sgCount;ssi++){
+if(sortedGroups[ssi].seqPulse<sortedGroups[ssi - 1].seqPulse){sgNeedSort=true;break;}
+}
+if(sgNeedSort)sortedGroups.sort(function(a,b){return a.seqPulse - b.seqPulse;});
 var voiceOrder={bass:0,tenor:1,alto:2};
 var nextHIdx=0;
-accompEvents=sortedGroups.map(function(g,gIdx){
-g.voices.sort(function(a,b){return(voiceOrder[a.voice]||0)-(voiceOrder[b.voice]||0);});
+accompEvents=new Array(sortedGroups.length);
+for(var gIdx=0;gIdx<sortedGroups.length;gIdx++){
+var gr=sortedGroups[gIdx];
+var gVs=gr.voices;
+if(gVs.length>1){
+gVs.sort(function(a,b){return(voiceOrder[a.voice]||0)-(voiceOrder[b.voice]||0);});
+}
 var isChordChange=false;
-var hIdx=Math.max(0,nextHIdx - 1);
-while(nextHIdx<harmonies.length&&harmonies[nextHIdx].seqPulse<=g.seqPulse + 0.04){
+var hIdx=nextHIdx>0?nextHIdx - 1:0;
+while(nextHIdx<harmonies.length&&harmonies[nextHIdx].seqPulse<=gr.seqPulse + 0.04){
 hIdx=harmonies[nextHIdx].harmIdx;
 isChordChange=true;
 nextHIdx++;
 }
 var maxDur=0.25;
-g.voices.forEach(function(v){if(v.durPulses>maxDur)maxDur=v.durPulses;});
-return{
+var gNotes=new Array(gVs.length);
+for(var gv=0;gv<gVs.length;gv++){
+if(gVs[gv].durPulses>maxDur)maxDur=gVs[gv].durPulses;
+gNotes[gv]=gVs[gv].midi;
+}
+accompEvents[gIdx]={
 harmIdx:hIdx,
-seqPulse:g.seqPulse,
+seqPulse:gr.seqPulse,
 durPulses:maxDur,
-voices:g.voices,
-notes:g.voices.map(function(v){return v.midi;}),
+voices:gVs,
+notes:gNotes,
 isChordChange:isChordChange,
 isFinalHarm:gIdx===sortedGroups.length - 1,
 kind:'satb'
 };
-});
-harmonies.forEach(function(h){
-var sounding={};
-satbNotesRaw.forEach(function(sn){
-if(sn.seqPulse<=h.seqPulse + 0.04&&(sn.seqPulse + sn.durPulses)>h.seqPulse + 0.01){
-sounding[sn.voice]=sn.midi;
 }
-});
+for(var hi=0;hi<harmonies.length;hi++){
+var h=harmonies[hi];
+var sounding={};
+for(var snj=0;snj<satbNotesRaw.length;snj++){
+var sn2=satbNotesRaw[snj];
+if(sn2.seqPulse<=h.seqPulse + 0.04&&(sn2.seqPulse + sn2.durPulses)>h.seqPulse + 0.01){
+sounding[sn2.voice]=sn2.midi;
+}
+}
 if(Number.isFinite(sounding.bass))h.bassMidi=sounding.bass;
 if(Number.isFinite(sounding.tenor))h.tenorMidi=sounding.tenor;
 if(Number.isFinite(sounding.alto))h.altoMidi=sounding.alto;
@@ -2217,28 +2911,34 @@ if(Number.isFinite(h.tenorMidi))vList.push(h.tenorMidi);
 if(Number.isFinite(h.altoMidi))vList.push(h.altoMidi);
 if(Number.isFinite(h.sopranoMidi))vList.push(h.sopranoMidi);
 if(vList.length)h.voices=vList;
-});
+}
 }else{
 accompEvents=buildPhraseAccompaniment(harmonies,notes,hymnDef);
 }
 applyPhraseHumanization(notes,accompEvents,hymnDef,hymnKey,phraseIdx,stanzaIdx);
 var minMidi=127,maxMidi=0;
-notes.forEach(function(n){
-if(n.midi<minMidi)minMidi=n.midi;
-if(n.midi>maxMidi)maxMidi=n.midi;
-});
+for(var mi=0;mi<notes.length;mi++){
+var nm=notes[mi].midi;
+if(nm<minMidi)minMidi=nm;
+if(nm>maxMidi)maxMidi=nm;
+}
 if(minMidi>maxMidi){minMidi=60;maxMidi=72;}
-return{
+var transFifths=transposeFifths(basePhFifths,tSemi);
+var compiled={
 cacheKey:hymnKey + '|' + phraseIdx + '|' + stanzaIdx + '|t' + tSemi,
 hymnKey:hymnKey,phraseIdx:phraseIdx,stanzaIdx:stanzaIdx,transposeSemitones:tSemi,
-keyFifths:transposeFifths(basePhFifths,tSemi),
-keyName:keyNameFromFifths(transposeFifths(basePhFifths,tSemi)),
+keyFifths:transFifths,
+keyName:keyNameFromFifths(transFifths),
 xml:xml,notes:notes,harmonies:harmonies,accompEvents:accompEvents,
 lastSATB:lastSATB,sylTokens:sylTokens,
 lineText:(ph.lines&&ph.lines[stanzaIdx])?ph.lines[stanzaIdx]:'',
 totalPulses:cursorPulses,
 minMidi:minMidi,maxMidi:maxMidi
 };
+if(lruKey){
+compilePhraseCache.set(lruKey,cloneCompiledPhrase(compiled));
+}
+return compiled;
 }
 function midiVelToNorm(midiVel){
 return Math.max(1,Math.min(127,Math.round(midiVel)))/ 127;
@@ -2276,72 +2976,147 @@ return mean + sd*Math.sqrt(-2*Math.log(u1))*Math.cos(2*Math.PI*u2);
 };
 return{next:next,gauss:gauss};
 }
-function createSmoothCurve(rng,periodBeats,sampleBeats,targetSd){
+function computeSmoothCurveValues(rng,periodBeats,sampleBeats,targetSd){
+var n=sampleBeats.length;
+var out=new Float64Array(n);
+if(!n||targetSd<=0)return out;
 var period=Math.max(0.25,periodBeats||4.0);
-if(!sampleBeats.length||targetSd<=0)return function(){return 0;};
-var minB=Infinity,maxB=-Infinity;
-for(var i=0;i<sampleBeats.length;i++){
-if(sampleBeats[i]<minB)minB=sampleBeats[i];
-if(sampleBeats[i]>maxB)maxB=sampleBeats[i];
+var minB=sampleBeats[0],maxB=sampleBeats[0];
+for(var i=1;i<n;i++){
+var sb=sampleBeats[i];
+if(sb<minB)minB=sb;
+if(sb>maxB)maxB=sb;
 }
 var lo=Math.floor(minB / period)- 1;
 var hi=Math.ceil(maxB / period)+ 1;
-var knots={};
-for(var k=lo;k<=hi;k++)knots[k]=rng.gauss(0,1);
-var rawAt=function(beat){
-var x=beat / period;
+var kCount=hi - lo + 1;
+var knots=new Float64Array(kCount);
+for(var k=0;k<kCount;k++)knots[k]=rng.gauss(0,1);
+var sum=0;
+var pi=Math.PI;
+for(var j=0;j<n;j++){
+var x=sampleBeats[j]/ period;
 var k0=Math.floor(x);
 var frac=x - k0;
-var a=knots[k0]!=null?knots[k0]:0;
-var b=knots[k0 + 1]!=null?knots[k0 + 1]:a;
-var w=0.5 - 0.5*Math.cos(Math.PI*frac);
-return a +(b - a)*w;
-};
-var rawVals=sampleBeats.map(rawAt);
-var mean=rawVals.reduce(function(acc,v){return acc + v;},0)/ rawVals.length;
-var variance=rawVals.reduce(function(acc,v){var d=v - mean;return acc + d*d;},0)/ rawVals.length;
-var sd=Math.sqrt(variance);
-var scale=sd>1e-9?(targetSd / sd):0;
-return function(beat){return scale?(rawAt(beat)- mean)*scale:0;};
+var idx0=k0 - lo;
+var a=(idx0>=0&&idx0<kCount)?knots[idx0]:0;
+var b=(idx0 + 1>=0&&idx0 + 1<kCount)?knots[idx0 + 1]:a;
+var w=0.5 - 0.5*Math.cos(pi*frac);
+var v=a +(b - a)*w;
+out[j]=v;
+sum +=v;
+}
+var mean=sum / n;
+var varSum=0;
+for(var m=0;m<n;m++){
+var dm=out[m]- mean;
+varSum +=dm*dm;
+}
+var sd=Math.sqrt(varSum / n);
+if(sd>1e-9){
+var scale=targetSd / sd;
+for(var s=0;s<n;s++)out[s]=(out[s]- mean)*scale;
+}else{
+for(var z=0;z<n;z++)out[z]=0;
+}
+return out;
 }
 function applyPhraseHumanization(notes,accompEvents,hymnDef,hymnKey,phraseIdx,stanzaIdx){
 var st=HYMN_HUMANIZE;
-var rng=makeSeededRng(hashSeedString(String(hymnKey)+ ':' + phraseIdx + ':' + stanzaIdx));
-var groupMap=new Map();
-var ensureGroup=function(seqPulse,beatInBar,isPickupBar){
-var key=Math.round(seqPulse*1000);
-var g=groupMap.get(key);
-if(!g){
-g={seqPulse:seqPulse,beatInBar:beatInBar||0,isPickupBar:Boolean(isPickupBar),items:[]};
-groupMap.set(key,g);
-}
-return g;
+var rSeed=(hashSeedString(String(hymnKey)+ ':' + phraseIdx + ':' + stanzaIdx)>>>0)||1;
+var imul=imulFn;
+var TWO_PI=Math.PI*2;
+var nextRand=function(){
+rSeed=(rSeed + 0x6D2B79F5)>>>0;
+var t=imul(rSeed ^(rSeed>>>15),1|rSeed);
+t=(t + imul(t ^(t>>>7),61|t))^ t;
+return((t ^(t>>>14))>>>0)/ 4294967296;
 };
-(notes||[]).forEach(function(n){
-if(n.isTieStop)return;
-ensureGroup(n.seqPulse,n.beatInBar,n.isPickupBar).items.push({kind:'melody',midi:n.midi,ref:n});
-});
-(accompEvents||[]).forEach(function(ev){
-var g=ensureGroup(ev.seqPulse,0,false);
-(ev.voices||[]).forEach(function(v){
-g.items.push({kind:'accomp',midi:v.midi,ref:v});
-});
-});
-var groups=Array.from(groupMap.values()).sort(function(a,b){return a.seqPulse - b.seqPulse;});
-if(!groups.length)return;
-var sampleBeats=groups.map(function(g){return g.seqPulse;});
-var wander=createSmoothCurve(rng,4.0,sampleBeats,st.timingMs*0.5);
-var wanderSlow=createSmoothCurve(rng,16.0,sampleBeats,st.timingMs*0.28);
-var velSwell=createSmoothCurve(rng,8.0,sampleBeats,st.velocityAmount*0.32);
-var nGrp=groups.length;
-var rubatoPhase=rng.next()*Math.PI*2;
+var nextGauss=function(mean,sd){
+if(!sd)return mean;
+var u1=nextRand();
+if(u1<1e-9)u1=1e-9;
+var u2=nextRand();
+return mean + sd*Math.sqrt(-2*Math.log(u1))*Math.cos(TWO_PI*u2);
+};
+var rngWrap={next:nextRand,gauss:nextGauss};
+var groups=[];
+var gCount=0;
+var lastG=null;
+var nLen=notes?notes.length:0;
+for(var ni=0;ni<nLen;ni++){
+var n=notes[ni];
+if(n.isTieStop)continue;
+var gk1=Math.round(n.seqPulse*1000);
+var g1=(lastG&&lastG.k===gk1)?lastG:null;
+if(!g1){
+for(var fi1=gCount - 1;fi1>=0;fi1--){
+if(groups[fi1].k===gk1){g1=groups[fi1];break;}
+}
+if(!g1){
+g1={k:gk1,seqPulse:n.seqPulse,beatInBar:n.beatInBar||0,isPickupBar:Boolean(n.isPickupBar),items:[]};
+groups.push(g1);
+gCount++;
+}
+lastG=g1;
+}
+g1.items.push(n);
+}
+var aLen=accompEvents?accompEvents.length:0;
+lastG=null;
+var hintIdx=0;
+for(var ei=0;ei<aLen;ei++){
+var ev=accompEvents[ei];
+var gk2=Math.round(ev.seqPulse*1000);
+var g2=(lastG&&lastG.k===gk2)?lastG:null;
+if(!g2){
+if(hintIdx<gCount&&groups[hintIdx].k===gk2){
+g2=groups[hintIdx++];
+}else{
+for(var fi2=0;fi2<gCount;fi2++){
+if(groups[fi2].k===gk2){g2=groups[fi2];hintIdx=fi2 + 1;break;}
+}
+}
+if(!g2){
+g2={k:gk2,seqPulse:ev.seqPulse,beatInBar:0,isPickupBar:false,items:[]};
+groups.push(g2);
+gCount++;
+}
+lastG=g2;
+}
+var evVs=ev.voices;
+if(evVs){
+for(var vi=0;vi<evVs.length;vi++){
+g2.items.push(evVs[vi]);
+}
+}
+}
+var nGrp=gCount;
+if(!nGrp)return;
+var needSort=false;
+for(var si=1;si<nGrp;si++){
+if(groups[si].seqPulse<groups[si - 1].seqPulse){needSort=true;break;}
+}
+if(needSort)groups.sort(function(a,b){return a.seqPulse - b.seqPulse;});
+var sampleBeats=new Float64Array(nGrp);
+for(var bi=0;bi<nGrp;bi++)sampleBeats[bi]=groups[bi].seqPulse;
+var wanderVals=computeSmoothCurveValues(rngWrap,4.0,sampleBeats,st.timingMs*0.5);
+var wanderSlowVals=computeSmoothCurveValues(rngWrap,16.0,sampleBeats,st.timingMs*0.28);
+var velSwellVals=computeSmoothCurveValues(rngWrap,8.0,sampleBeats,st.velocityAmount*0.32);
+var rubatoPhase=nextRand()*TWO_PI;
 var barPulses=(hymnDef.beats||4)*(4 /(hymnDef.beatType||4))*(hymnDef.pulseScale||1);
 var halfBar=barPulses*0.5;
 var maxShift=Math.min(60,st.timingMs*1.6 + st.rubatoMs*0.8 + st.jitterMs*1.5 + 2.0);
+var negMaxShift=-maxShift;
 var lenSd=st.lengthPct / 100;
+var lenBound=2.5*lenSd;
+var velSd=st.velocityAmount*0.25;
 var fingerSd=Math.min(1.2,(st.chordSpreadMs + st.melodyLeadMs)*0.08);
-groups.forEach(function(g,gi){
-var pos=nGrp>1?gi /(nGrp - 1):0;
+var denomGrp=nGrp>1?(nGrp - 1):1;
+var rawOffsets=new Float64Array(16);
+for(var gi=0;gi<nGrp;gi++){
+var g=groups[gi];
+var pos=nGrp>1?gi / denomGrp:0;
 var arch=-0.35*st.rubatoMs*Math.sin(pos*Math.PI);
 var settle=pos>0.85?st.rubatoMs*((pos - 0.85)/ 0.15):0;
 var drift=0.25*st.rubatoMs*Math.sin(pos*Math.PI*3.0 + rubatoPhase);
@@ -2352,37 +3127,54 @@ if(Math.abs(g.beatInBar)<0.06)anchor=0.55;
 else if(barPulses>=3.5&&Math.abs(g.beatInBar - halfBar)<0.06)anchor=0.75;
 else if(Math.abs(g.beatInBar - Math.round(g.beatInBar))<0.06)anchor=0.85;
 }
-var sharedMs=(wander(g.seqPulse)+ wanderSlow(g.seqPulse))*anchor +
-rng.gauss(0,st.jitterMs)*anchor + rubatoMs;
-var swellVel=velSwell(g.seqPulse);
+var sharedMs=(wanderVals[gi]+ wanderSlowVals[gi])*anchor +
+nextGauss(0,st.jitterMs)*anchor + rubatoMs;
+var swellVel=velSwellVals[gi];
 var items=g.items;
-var pMin=Infinity,pMax=-Infinity;
-items.forEach(function(it){
-if(it.midi<pMin)pMin=it.midi;
-if(it.midi>pMax)pMax=it.midi;
-});
-var pRange=Math.max(1,pMax - pMin);
-var rawOffsets=items.map(function(it){
-if(items.length<2)return 0;
-var norm=(it.midi - pMin)/ pRange;
-return st.chordSpreadMs*(norm - 0.5)- st.melodyLeadMs*norm;
-});
-var meanOff=rawOffsets.reduce(function(acc,v){return acc + v;},0)/ rawOffsets.length;
-items.forEach(function(it,idx){
-var rollMs=items.length>1
-?(rawOffsets[idx]- meanOff)+ rng.gauss(0,fingerSd)
-:0;
-var clampedShared=Math.max(-maxShift,Math.min(maxShift,sharedMs));
-var clampedTotal=Math.max(-maxShift,Math.min(maxShift,sharedMs + rollMs));
-var durFactor=1.0 + Math.max(-2.5*lenSd,Math.min(2.5*lenSd,rng.gauss(0,lenSd)));
-var velDelta=swellVel + rng.gauss(0,st.velocityAmount*0.25);
-it.ref.humanSharedMs=clampedShared;
-it.ref.humanRollMs=clampedTotal - clampedShared;
-it.ref.humanTotalMs=clampedTotal;
-it.ref.humanDurFactor=durFactor;
-it.ref.humanVelDelta=velDelta;
-});
-});
+var iLen=items.length;
+var clampedShared=sharedMs<negMaxShift?negMaxShift:(sharedMs>maxShift?maxShift:sharedMs);
+if(iLen===1){
+var ref0=items[0];
+var dG0=nextGauss(0,lenSd);
+var df0=1.0 +(dG0<-lenBound?-lenBound:(dG0>lenBound?lenBound:dG0));
+ref0.humanSharedMs=clampedShared;
+ref0.humanRollMs=0;
+ref0.humanTotalMs=clampedShared;
+ref0.humanDurFactor=df0;
+ref0.humanVelDelta=swellVel + nextGauss(0,velSd);
+}else{
+if(iLen>rawOffsets.length)rawOffsets=new Float64Array(iLen*2);
+var pMin=items[0].midi,pMax=items[0].midi;
+for(var im=1;im<iLen;im++){
+var mm=items[im].midi;
+if(mm<pMin)pMin=mm;
+if(mm>pMax)pMax=mm;
+}
+var pRange=pMax - pMin;
+if(pRange<1)pRange=1;
+var sumOff=0;
+for(var io=0;io<iLen;io++){
+var norm=(items[io].midi - pMin)/ pRange;
+var ro=st.chordSpreadMs*(norm - 0.5)- st.melodyLeadMs*norm;
+rawOffsets[io]=ro;
+sumOff +=ro;
+}
+var meanOff=sumOff / iLen;
+for(var idx=0;idx<iLen;idx++){
+var rollMs=(rawOffsets[idx]- meanOff)+ nextGauss(0,fingerSd);
+var tot=sharedMs + rollMs;
+var clampedTotal=tot<negMaxShift?negMaxShift:(tot>maxShift?maxShift:tot);
+var dG=nextGauss(0,lenSd);
+var durFactor=1.0 +(dG<-lenBound?-lenBound:(dG>lenBound?lenBound:dG));
+var ref=items[idx];
+ref.humanSharedMs=clampedShared;
+ref.humanRollMs=clampedTotal - clampedShared;
+ref.humanTotalMs=clampedTotal;
+ref.humanDurFactor=durFactor;
+ref.humanVelDelta=swellVel + nextGauss(0,velSd);
+}
+}
+}
 }
 function humanizeMelodyNote(n,idx,allNotes,hymnDef){
 var total=Math.max(1,allNotes.length - 1);
@@ -2511,6 +3303,8 @@ var micStream=null;
 var micSource=null;
 var analyser=null;
 var timeBuf=null;
+var timeBufCache=null;
+var micStartToken=0;
 var micDeviceId='';
 var micActive=false;
 var medianBuf=[];
@@ -2532,15 +3326,24 @@ var diff=chromaDiffCents(detectedMidi,refMidi)/ 100;
 return refMidi + diff;
 }
 var nsdfScratch=null;
+var peakTaus=new Int32Array(256);
+var peakVals=new Float32Array(256);
+var mpmResult={rms:0,freq:null,midi:null,clarity:0};
 function detectPitchMPM(buf,sampleRate){
 var n=buf.length;
 var sumSq=0;
 for(var i=0;i<n;i++)sumSq +=buf[i]*buf[i];
 var rms=Math.sqrt(sumSq / n);
-if(rms<RMS_FLOOR)return{rms:rms,freq:null,midi:null,clarity:0};
+if(rms<RMS_FLOOR){
+mpmResult.rms=rms;mpmResult.freq=null;mpmResult.midi=null;mpmResult.clarity=0;
+return mpmResult;
+}
 var minLag=Math.max(8,Math.floor(sampleRate / MAX_HZ));
 var maxLag=Math.min(Math.floor(n / 2),Math.ceil(sampleRate / MIN_HZ));
-if(maxLag<=minLag + 4)return{rms:rms,freq:null,midi:null,clarity:0};
+if(maxLag<=minLag + 4){
+mpmResult.rms=rms;mpmResult.freq=null;mpmResult.midi=null;mpmResult.clarity=0;
+return mpmResult;
+}
 if(!nsdfScratch||nsdfScratch.length<maxLag + 1){
 nsdfScratch=new Float32Array(maxLag + 1);
 }
@@ -2558,7 +3361,7 @@ mNorm +=a*a + b*b;
 }
 nsdf[tau]=mNorm>0?(2*acf)/ mNorm:0;
 }
-var peaks=[];
+var peakCount=0;
 var inPos=false;
 var curMaxTau=minLag;
 var curMaxVal=-1;
@@ -2576,25 +3379,43 @@ curMaxVal=v;
 }
 }else if(inPos){
 if(curMaxVal>0.25){
-peaks.push({tau:curMaxTau,val:curMaxVal});
+if(peakCount>=peakTaus.length){
+var nt=new Int32Array(peakTaus.length*2);
+var nv=new Float32Array(peakVals.length*2);
+nt.set(peakTaus);nv.set(peakVals);
+peakTaus=nt;peakVals=nv;
+}
+peakTaus[peakCount]=curMaxTau;
+peakVals[peakCount]=curMaxVal;
+peakCount++;
 if(curMaxVal>globalMax)globalMax=curMaxVal;
 }
 inPos=false;
 }
 }
 if(inPos&&curMaxVal>0.25){
-peaks.push({tau:curMaxTau,val:curMaxVal});
+if(peakCount>=peakTaus.length){
+var nt2=new Int32Array(peakTaus.length*2);
+var nv2=new Float32Array(peakVals.length*2);
+nt2.set(peakTaus);nv2.set(peakVals);
+peakTaus=nt2;peakVals=nv2;
+}
+peakTaus[peakCount]=curMaxTau;
+peakVals[peakCount]=curMaxVal;
+peakCount++;
 if(curMaxVal>globalMax)globalMax=curMaxVal;
 }
-if(!peaks.length||globalMax<CLARITY_FLOOR){
-return{rms:rms,freq:null,midi:null,clarity:globalMax};
+if(!peakCount||globalMax<CLARITY_FLOOR){
+mpmResult.rms=rms;mpmResult.freq=null;mpmResult.midi=null;mpmResult.clarity=globalMax;
+return mpmResult;
 }
 var threshold=globalMax*0.90;
-var chosen=peaks[0];
-for(var k=0;k<peaks.length;k++){
-if(peaks[k].val>=threshold){chosen=peaks[k];break;}
+var chosenTau=peakTaus[0];
+var chosenVal=peakVals[0];
+for(var k=0;k<peakCount;k++){
+if(peakVals[k]>=threshold){chosenTau=peakTaus[k];chosenVal=peakVals[k];break;}
 }
-var bestTau=chosen.tau;
+var bestTau=chosenTau;
 if(bestTau>minLag&&bestTau<maxLag){
 var yL=nsdf[bestTau - 1];
 var yC=nsdf[bestTau];
@@ -2606,9 +3427,11 @@ bestTau +=(yL - yR)/ denom;
 }
 var freq=sampleRate / bestTau;
 if(freq<MIN_HZ||freq>MAX_HZ||!isFinite(freq)){
-return{rms:rms,freq:null,midi:null,clarity:chosen.val};
+mpmResult.rms=rms;mpmResult.freq=null;mpmResult.midi=null;mpmResult.clarity=chosenVal;
+return mpmResult;
 }
-return{rms:rms,freq:freq,midi:freqToMidi(freq),clarity:chosen.val};
+mpmResult.rms=rms;mpmResult.freq=freq;mpmResult.midi=freqToMidi(freq);mpmResult.clarity=chosenVal;
+return mpmResult;
 }
 function smoothMidi(rawMidi){
 if(!Number.isFinite(rawMidi)){
@@ -2618,8 +3441,18 @@ return null;
 }
 medianBuf.push(rawMidi);
 if(medianBuf.length>3)medianBuf.shift();
-var sorted=medianBuf.slice().sort(function(a,b){return a - b;});
-var med=sorted[Math.floor(sorted.length / 2)];
+var med;
+var len=medianBuf.length;
+if(len===1){
+med=medianBuf[0];
+}else if(len===2){
+med=medianBuf[0]<=medianBuf[1]?medianBuf[1]:medianBuf[0];
+}else{
+var a=medianBuf[0],b=medianBuf[1],c=medianBuf[2];
+if(a>b){var t1=a;a=b;b=t1;}
+if(b>c){b=c;}
+med=a>b?a:b;
+}
 if(emaMidi===null||Math.abs(med - emaMidi)>9){
 emaMidi=med;
 }else{
@@ -2633,6 +3466,7 @@ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
 return Promise.reject(new Error('Tu navegador no permite acceso al micr\u00f3fono.'));
 }
 stopMic();
+var myToken=++micStartToken;
 var audioEngine=window.__HM_AUDIO__;
 if(audioEngine&&typeof audioEngine.syncAudioSessionCategory==='function'){
 audioEngine.syncAudioSessionCategory(true);
@@ -2651,33 +3485,58 @@ autoGainControl:false
 };
 if(deviceId)constraints.audio.deviceId={exact:deviceId};
 return navigator.mediaDevices.getUserMedia(constraints).then(function(stream){
+if(myToken!==micStartToken){
+try{stream.getTracks().forEach(function(t){t.stop();});}catch(_){}
+return false;
+}
+var liveCtx=audioEngine?audioEngine.ensureAudioContext():ctx;
+if(!liveCtx||liveCtx.state==='closed'){
+try{stream.getTracks().forEach(function(t){t.stop();});}catch(_){}
+throw new Error('AudioContext cerrado.');
+}
 micStream=stream;
 micDeviceId=deviceId||'';
-micSource=ctx.createMediaStreamSource(stream);
-analyser=ctx.createAnalyser();
+var tracks=stream.getTracks?stream.getTracks():[];
+for(var ti=0;ti<tracks.length;ti++){
+try{
+tracks[ti].onended=function(){
+if(micStream===stream)stopMic();
+};
+}catch(_){}
+}
+micSource=liveCtx.createMediaStreamSource(stream);
+analyser=liveCtx.createAnalyser();
 analyser.fftSize=2048;
 micSource.connect(analyser);
-timeBuf=new Float32Array(analyser.fftSize);
+if(!timeBufCache||timeBufCache.length!==analyser.fftSize){
+timeBufCache=new Float32Array(analyser.fftSize);
+}
+timeBuf=timeBufCache;
 micActive=true;
 medianBuf.length=0;
 emaMidi=null;
 return true;
 }).catch(function(err){
-if(audioEngine&&typeof audioEngine.syncAudioSessionCategory==='function'){
+if(myToken===micStartToken&&audioEngine&&typeof audioEngine.syncAudioSessionCategory==='function'){
 audioEngine.syncAudioSessionCategory(false);
 }
 throw err;
 });
 }
 function stopMic(){
+micStartToken++;
 var wasActive=micActive||Boolean(micStream);
 micActive=false;
 if(micSource){try{micSource.disconnect();}catch(_){}micSource=null;}
-analyser=null;
+if(analyser){try{analyser.disconnect();}catch(_){}analyser=null;}
 timeBuf=null;
 if(micStream){
 try{
-micStream.getTracks().forEach(function(t){t.stop();});
+var tracks=micStream.getTracks?micStream.getTracks():[];
+for(var ti=0;ti<tracks.length;ti++){
+try{tracks[ti].onended=null;}catch(_){}
+try{tracks[ti].stop();}catch(_){}
+}
 }catch(_){}
 micStream=null;
 }
@@ -2973,17 +3832,53 @@ if(!Number.isFinite(oct))return null;
 return(oct + 1)*12 + base +(Number(alter)||0);
 }
 function parseHarmonyNode(node,cursorBeats,harmIndex){
-var rsEl=node.querySelector('root > root-step');
-var rootStep=rsEl&&rsEl.textContent?rsEl.textContent.trim():'';
-var raEl=node.querySelector('root > root-alter');
-var rootAlter=Number(raEl?raEl.textContent:0)||0;
-var kindEl=node.querySelector('kind');
-var kindText=kindEl?(kindEl.getAttribute('text')||'').trim():'';
-var kindVal=kindEl?(kindEl.textContent||'').trim():'major';
-var bsEl=node.querySelector('bass > bass-step');
-var bassStep=bsEl&&bsEl.textContent?bsEl.textContent.trim():'';
-var baEl=node.querySelector('bass > bass-alter');
-var bassAlter=Number(baEl?baEl.textContent:0)||0;
+var rootStep='',rootAlter=0,kindText='',kindVal='major',bassStep='',bassAlter=0;
+var hasRootStep=false,hasRootAlter=false,hasKind=false,hasBassStep=false,hasBassAlter=false;
+var kids=node.childNodes;
+if(kids){
+for(var i=0;i<kids.length;i++){
+var ch=kids[i];
+if(!ch||ch.nodeType!==1)continue;
+var nm=(ch.localName||ch.tagName||'').toLowerCase();
+if(nm==='root'){
+var rk=ch.childNodes;
+if(rk){
+for(var ri=0;ri<rk.length;ri++){
+var rch=rk[ri];
+if(!rch||rch.nodeType!==1)continue;
+var rnm=(rch.localName||rch.tagName||'').toLowerCase();
+if(!hasRootStep&&rnm==='root-step'){
+hasRootStep=true;
+rootStep=rch.textContent?rch.textContent.trim():'';
+}else if(!hasRootAlter&&rnm==='root-alter'){
+hasRootAlter=true;
+rootAlter=Number(rch.textContent)||0;
+}
+}
+}
+}else if(!hasKind&&nm==='kind'){
+hasKind=true;
+kindText=(ch.getAttribute('text')||'').trim();
+kindVal=(ch.textContent||'').trim();
+}else if(nm==='bass'){
+var bk=ch.childNodes;
+if(bk){
+for(var bi=0;bi<bk.length;bi++){
+var bch=bk[bi];
+if(!bch||bch.nodeType!==1)continue;
+var bnm=(bch.localName||bch.tagName||'').toLowerCase();
+if(!hasBassStep&&bnm==='bass-step'){
+hasBassStep=true;
+bassStep=bch.textContent?bch.textContent.trim():'';
+}else if(!hasBassAlter&&bnm==='bass-alter'){
+hasBassAlter=true;
+bassAlter=Number(bch.textContent)||0;
+}
+}
+}
+}
+}
+}
 var rootBase=STEP_SEMITONE[String(rootStep||'').toUpperCase()];
 if(rootBase==null)return null;
 var rootPc=((rootBase + rootAlter)% 12 + 12)% 12;
@@ -2999,6 +3894,86 @@ midiNotes:buildChordVoicing(rootPc,kLookup,bassPc),
 startBeat:cursorBeats
 };
 }
+function createXmlLRU(maxSize){
+var cap=maxSize||256;
+var map=new Map();
+return{
+get:function(key){
+if(!map.has(key))return undefined;
+var val=map.get(key);
+map.delete(key);
+map.set(key,val);
+return val;
+},
+set:function(key,val){
+if(map.has(key))map.delete(key);
+else if(map.size>=cap){
+var firstKey=map.keys().next().value;
+map.delete(firstKey);
+}
+map.set(key,val);
+return val;
+}
+};
+}
+var scoreXmlCache=createXmlLRU(256);
+var psalmXmlCache=createXmlLRU(256);
+function cloneParsedScore(s){
+var cNotes=new Array(s.notes.length);
+for(var i=0;i<s.notes.length;i++){
+var n=s.notes[i];
+cNotes[i]={
+index:n.index,midi:n.midi,step:n.step,alter:n.alter,octave:n.octave,
+noteType:n.noteType,startBeat:n.startBeat,durBeats:n.durBeats,playDurBeats:n.playDurBeats,
+isTieStop:n.isTieStop,isChordNote:n.isChordNote,sylIdx:n.sylIdx,lyricText:n.lyricText
+};
+}
+var cHarms=new Array(s.harmonies.length);
+for(var j=0;j<s.harmonies.length;j++){
+var h=s.harmonies[j];
+cHarms[j]={index:h.index,label:h.label,midiNotes:h.midiNotes.slice(),startBeat:h.startBeat};
+}
+var cToks=new Array(s.sylTokens.length);
+for(var k=0;k<s.sylTokens.length;k++){
+var tk=s.sylTokens[k];
+cToks[k]={text:tk.text,joinPrev:tk.joinPrev,firstNoteIdx:tk.firstNoteIdx};
+}
+return{notes:cNotes,harmonies:cHarms,sylTokens:cToks,isPsalmTone:s.isPsalmTone,totalBeats:s.totalBeats};
+}
+function clonePsalmMeasures(list){
+var out=new Array(list.length);
+for(var i=0;i<list.length;i++){
+var m=list[i];
+var hd=m.hold;
+var rl=m.release;
+var rNotes=new Array(rl.notes.length);
+for(var j=0;j<rl.notes.length;j++){
+var n=rl.notes[j];
+rNotes[j]={
+noteIndex:n.noteIndex,midi:n.midi,step:n.step,alter:n.alter,
+octave:n.octave,noteType:n.noteType,
+startBeat:n.startBeat,durBeats:n.durBeats,playDurBeats:n.playDurBeats
+};
+}
+var rHarms=new Array(rl.harmonies.length);
+for(var k=0;k<rl.harmonies.length;k++){
+var h=rl.harmonies[k];
+rHarms[k]={harmIndex:h.harmIndex,label:h.label,midiNotes:h.midiNotes.slice(),startBeat:h.startBeat};
+}
+out[i]={
+measureIndex:m.measureIndex,
+hold:{
+midi:hd.midi,step:hd.step,alter:hd.alter,octave:hd.octave,
+noteType:hd.noteType,noteIndex:hd.noteIndex,
+chordMidiNotes:hd.chordMidiNotes.slice(),
+chordLabel:hd.chordLabel,
+harmIndex:hd.harmIndex
+},
+release:{notes:rNotes,harmonies:rHarms,totalBeats:rl.totalBeats}
+};
+}
+return out;
+}
 function getDirectChildElementsByTag(parent,tagName){
 if(!parent||!parent.childNodes)return[];
 var want=String(tagName||'').toLowerCase();
@@ -3006,8 +3981,9 @@ var res=[];
 var kids=parent.childNodes;
 for(var i=0;i<kids.length;i++){
 var n=kids[i];
-if(n&&n.nodeType===1&&n.tagName&&n.tagName.toLowerCase()===want){
-res.push(n);
+if(n&&n.nodeType===1){
+var nm=n.localName||n.tagName;
+if(nm&&nm.toLowerCase()===want)res.push(n);
 }
 }
 return res;
@@ -3021,15 +3997,97 @@ if(kids[i]&&kids[i].nodeType===1)res.push(kids[i]);
 }
 return res;
 }
+function safePosDur(rawText,fallback){
+var val=Number(rawText);
+return(Number.isFinite(val)&&val>0)?val:fallback;
+}
+function safeNonNegDur(rawText){
+var val=Number(rawText);
+return(Number.isFinite(val)&&val>0)?val:0;
+}
+function readNoteChildren(noteNode,wantLyric){
+var isRest=false,isChord=false;
+var durText=null,hasDur=false;
+var step='',alter=0,octave='',noteType='';
+var hasStep=false,hasAlter=false,hasOctave=false,hasType=false;
+var tieStart=false,tieStop=false;
+var lyricText='',syllabic='single',hasLyric=false;
+var kids=noteNode.childNodes;
+if(kids){
+for(var i=0;i<kids.length;i++){
+var ch=kids[i];
+if(!ch||ch.nodeType!==1)continue;
+var nm=(ch.localName||ch.tagName||'').toLowerCase();
+if(nm==='rest'){isRest=true;}
+else if(nm==='chord'){isChord=true;}
+else if(!hasDur&&nm==='duration'){hasDur=true;durText=ch.textContent;}
+else if(nm==='pitch'){
+var pk=ch.childNodes;
+if(pk){
+for(var pi=0;pi<pk.length;pi++){
+var pch=pk[pi];
+if(!pch||pch.nodeType!==1)continue;
+var pnm=(pch.localName||pch.tagName||'').toLowerCase();
+if(!hasStep&&pnm==='step'){hasStep=true;step=pch.textContent?pch.textContent.trim():'';}
+else if(!hasAlter&&pnm==='alter'){hasAlter=true;alter=Number(pch.textContent)||0;}
+else if(!hasOctave&&pnm==='octave'){hasOctave=true;octave=pch.textContent?pch.textContent.trim():'';}
+}
+}
+}else if(!hasType&&nm==='type'){
+hasType=true;
+noteType=ch.textContent?ch.textContent.trim():'';
+}else if(wantLyric&&nm==='tie'){
+var tType=ch.getAttribute('type');
+if(tType==='start')tieStart=true;
+else if(tType==='stop')tieStop=true;
+}else if(wantLyric&&!hasLyric&&nm==='lyric'){
+hasLyric=true;
+var lk=ch.childNodes;
+var hasLt=false,hasSy=false;
+if(lk){
+for(var li=0;li<lk.length;li++){
+var lch=lk[li];
+if(!lch||lch.nodeType!==1)continue;
+var lnm=(lch.localName||lch.tagName||'').toLowerCase();
+if(!hasLt&&lnm==='text'){hasLt=true;lyricText=(lch.textContent||'').trim();}
+else if(!hasSy&&lnm==='syllabic'){hasSy=true;syllabic=(lch.textContent||'single').trim();}
+}
+}
+}
+}
+}
+return{
+isRest:isRest,isChord:isChord,hasDur:hasDur,durText:durText,
+step:step,alter:alter,octave:octave,noteType:noteType,
+tieStart:tieStart,tieStop:tieStop,lyricText:lyricText,syllabic:syllabic
+};
+}
+function findFirstChildTag(parent,wantTag){
+var kids=parent&&parent.childNodes;
+if(!kids)return null;
+for(var i=0;i<kids.length;i++){
+var ch=kids[i];
+if(ch&&ch.nodeType===1){
+var nm=(ch.localName||ch.tagName||'').toLowerCase();
+if(nm===wantTag)return ch;
+}
+}
+return null;
+}
 function parseMusicXmlScore(xmlStr){
-if(!xmlStr||typeof DOMParser==='undefined'){
+if(!xmlStr||typeof xmlStr!=='string'||typeof DOMParser==='undefined'){
 return{notes:[],harmonies:[],sylTokens:[],isPsalmTone:false,totalBeats:0};
+}
+var canCache=xmlStr.length<=65536;
+if(canCache){
+var cached=scoreXmlCache.get(xmlStr);
+if(cached!==undefined)return cloneParsedScore(cached);
 }
 var parser=new DOMParser();
 var doc=parser.parseFromString(xmlStr,'application/xml');
-var part=doc.querySelector('part');
+var part=doc?doc.querySelector('part'):null;
 if(!part)return{notes:[],harmonies:[],sylTokens:[],isPsalmTone:false,totalBeats:0};
-var measures=getDirectChildElementsByTag(part,'measure');
+var pKids=part.childNodes;
 var divisions=4;
 var cursorBeats=0;
 var hasTimeSig=false;
@@ -3038,159 +4096,170 @@ var harmonies=[];
 var sylTokens=[];
 var openTies=new Map();
 var lastSylIdx=-1;
-measures.forEach(function(m){
-var mChildren=getAllChildElements(m);
+for(var mi=0;mi<pKids.length;mi++){
+var m=pKids[mi];
+if(!m||m.nodeType!==1)continue;
+var mnm=(m.localName||m.tagName||'').toLowerCase();
+if(mnm!=='measure')continue;
+var mKids=m.childNodes;
 var lastNonChordStartBeat=cursorBeats;
-mChildren.forEach(function(node){
-var tag=node.tagName?node.tagName.toLowerCase():'';
+for(var ci=0;ci<mKids.length;ci++){
+var node=mKids[ci];
+if(!node||node.nodeType!==1)continue;
+var nm=node.localName||node.tagName;
+var tag=nm?nm.toLowerCase():'';
 if(tag==='attributes'){
-var divEl=node.querySelector('divisions');
-if(divEl&&Number(divEl.textContent)>0)divisions=Number(divEl.textContent);
-if(node.querySelector('time'))hasTimeSig=true;
-return;
+var divEl=findFirstChildTag(node,'divisions');
+if(divEl){
+var dVal=Number(divEl.textContent);
+if(Number.isFinite(dVal)&&dVal>0)divisions=dVal;
+}
+if(!hasTimeSig&&findFirstChildTag(node,'time'))hasTimeSig=true;
+continue;
 }
 if(tag==='backup'){
-var bDur=Number((node.querySelector('duration')||{}).textContent||0);
+var bEl=findFirstChildTag(node,'duration');
+var bDur=bEl?safeNonNegDur(bEl.textContent):0;
 cursorBeats=Math.max(0,cursorBeats - bDur / divisions);
-return;
+continue;
 }
 if(tag==='forward'){
-var fDur=Number((node.querySelector('duration')||{}).textContent||0);
+var fEl=findFirstChildTag(node,'duration');
+var fDur=fEl?safeNonNegDur(fEl.textContent):0;
 cursorBeats +=fDur / divisions;
-return;
+continue;
 }
 if(tag==='harmony'){
 var hRec=parseHarmonyNode(node,cursorBeats,harmonies.length);
 if(hRec)harmonies.push(hRec);
-return;
+continue;
 }
 if(tag==='note'){
-var isRest=Boolean(node.querySelector('rest'));
-var isChord=Boolean(node.querySelector('chord'));
-var rawDur=Number((node.querySelector('duration')||{}).textContent||divisions);
+var nd=readNoteChildren(node,true);
+var rawDur=nd.hasDur?safePosDur(nd.durText,divisions):divisions;
 var durBeats=Math.max(0.125,rawDur / divisions);
-var startBeat=isChord?lastNonChordStartBeat:cursorBeats;
-if(!isChord){
+var startBeat=nd.isChord?lastNonChordStartBeat:cursorBeats;
+if(!nd.isChord){
 lastNonChordStartBeat=cursorBeats;
 cursorBeats +=durBeats;
 }
-if(isRest)return;
-var stEl=node.querySelector('pitch > step');
-var step=stEl&&stEl.textContent?stEl.textContent.trim():'';
-var alEl=node.querySelector('pitch > alter');
-var alter=Number(alEl?alEl.textContent:0)||0;
-var ocEl=node.querySelector('pitch > octave');
-var octave=ocEl&&ocEl.textContent?ocEl.textContent.trim():'';
-var tyEl=node.querySelector('type');
-var noteType=(tyEl&&tyEl.textContent?tyEl.textContent.trim():'')||'quarter';
-var midi=pitchToMidi(step,alter,octave);
-if(midi==null)return;
-var tieEls=Array.from(node.querySelectorAll('tie'));
-var tieStart=tieEls.some(function(t){return t.getAttribute('type')==='start';});
-var tieStop=tieEls.some(function(t){return t.getAttribute('type')==='stop';});
-var lyricEl=node.querySelector('lyric');
-var ltEl=lyricEl?lyricEl.querySelector('text'):null;
-var syEl=lyricEl?lyricEl.querySelector('syllabic'):null;
-var lyricText=(ltEl&&ltEl.textContent?ltEl.textContent:'').trim();
-var syllabic=(syEl&&syEl.textContent?syEl.textContent:'single').trim();
+if(nd.isRest)continue;
+var noteType=nd.noteType||'quarter';
+var midi=pitchToMidi(nd.step,nd.alter,nd.octave);
+if(midi==null)continue;
 var nIdx=notes.length;
-if(lyricText){
+if(nd.lyricText){
 sylTokens.push({
-text:lyricText.replace(/_/g,' ').replace(/\u203f/g,' '),
-joinPrev:syllabic==='middle'||syllabic==='end',
+text:nd.lyricText.replace(/_/g,' ').replace(/\u203f/g,' '),
+joinPrev:nd.syllabic==='middle'||nd.syllabic==='end',
 firstNoteIdx:nIdx
 });
 lastSylIdx=sylTokens.length - 1;
 }
 var noteRec={
-index:nIdx,midi:midi,step:step,alter:alter,octave:Number(octave),
+index:nIdx,midi:midi,step:nd.step,alter:nd.alter,octave:Number(nd.octave),
 noteType:noteType,startBeat:startBeat,durBeats:durBeats,playDurBeats:durBeats,
-isTieStop:tieStop,isChordNote:isChord,sylIdx:lastSylIdx,lyricText:lyricText
+isTieStop:nd.tieStop,isChordNote:nd.isChord,sylIdx:lastSylIdx,lyricText:nd.lyricText
 };
 notes.push(noteRec);
-if(tieStop&&openTies.has(midi)){
+if(nd.tieStop&&openTies.has(midi)){
 var rootIdx=openTies.get(midi);
 notes[rootIdx].playDurBeats +=durBeats;
-if(!tieStart)openTies.delete(midi);
-}else if(tieStart){
+if(!nd.tieStart)openTies.delete(midi);
+}else if(nd.tieStart){
 openTies.set(midi,nIdx);
 }
 }
-});
-});
-return{notes:notes,harmonies:harmonies,sylTokens:sylTokens,isPsalmTone:!hasTimeSig,totalBeats:cursorBeats};
+}
+}
+var result={notes:notes,harmonies:harmonies,sylTokens:sylTokens,isPsalmTone:!hasTimeSig,totalBeats:cursorBeats};
+if(canCache){
+scoreXmlCache.set(xmlStr,cloneParsedScore(result));
+}
+return result;
 }
 function parsePsalmToneMeasures(xmlStr){
-if(!xmlStr||typeof DOMParser==='undefined')return[];
+if(!xmlStr||typeof xmlStr!=='string'||typeof DOMParser==='undefined')return[];
+var canCache=xmlStr.length<=65536;
+if(canCache){
+var cached=psalmXmlCache.get(xmlStr);
+if(cached!==undefined)return clonePsalmMeasures(cached);
+}
 var parser=new DOMParser();
 var doc=parser.parseFromString(xmlStr,'application/xml');
-var part=doc.querySelector('part');
+var part=doc?doc.querySelector('part'):null;
 if(!part)return[];
-var measures=getDirectChildElementsByTag(part,'measure');
+var pKids=part.childNodes;
 var divisions=4;
 var globalNoteIdx=0;
 var globalHarmIdx=0;
+var mIdx=0;
 var out=[];
-measures.forEach(function(m,mIdx){
-var mChildren=getAllChildElements(m);
+for(var pmi=0;pmi<pKids.length;pmi++){
+var m=pKids[pmi];
+if(!m||m.nodeType!==1)continue;
+var mnm=(m.localName||m.tagName||'').toLowerCase();
+if(mnm!=='measure')continue;
+var curMIdx=mIdx++;
+var mKids=m.childNodes;
 var mCursor=0;
 var lastNonChord=0;
 var mNotes=[];
 var mHarms=[];
-mChildren.forEach(function(node){
-var tag=node.tagName?node.tagName.toLowerCase():'';
+for(var ci=0;ci<mKids.length;ci++){
+var node=mKids[ci];
+if(!node||node.nodeType!==1)continue;
+var nm=node.localName||node.tagName;
+var tag=nm?nm.toLowerCase():'';
 if(tag==='attributes'){
-var divEl=node.querySelector('divisions');
-if(divEl&&Number(divEl.textContent)>0)divisions=Number(divEl.textContent);
-return;
+var divEl=findFirstChildTag(node,'divisions');
+if(divEl){
+var dVal=Number(divEl.textContent);
+if(Number.isFinite(dVal)&&dVal>0)divisions=dVal;
+}
+continue;
 }
 if(tag==='backup'){
-mCursor=Math.max(0,mCursor - Number((node.querySelector('duration')||{}).textContent||0)/ divisions);
-return;
+var bEl=findFirstChildTag(node,'duration');
+mCursor=Math.max(0,mCursor -(bEl?safeNonNegDur(bEl.textContent):0)/ divisions);
+continue;
 }
 if(tag==='forward'){
-mCursor +=Number((node.querySelector('duration')||{}).textContent||0)/ divisions;
-return;
+var fEl=findFirstChildTag(node,'duration');
+mCursor +=(fEl?safeNonNegDur(fEl.textContent):0)/ divisions;
+continue;
 }
 if(tag==='harmony'){
 var hRec=parseHarmonyNode(node,mCursor,globalHarmIdx++);
 if(hRec)mHarms.push(hRec);
-return;
+continue;
 }
 if(tag==='note'){
-var isRest=Boolean(node.querySelector('rest'));
-var isChord=Boolean(node.querySelector('chord'));
-var rawDur=Number((node.querySelector('duration')||{}).textContent||divisions);
+var nd=readNoteChildren(node,false);
+var rawDur=nd.hasDur?safePosDur(nd.durText,divisions):divisions;
 var durBeats=Math.max(0.125,rawDur / divisions);
-var startBeat=isChord?lastNonChord:mCursor;
-if(!isChord){
+var startBeat=nd.isChord?lastNonChord:mCursor;
+if(!nd.isChord){
 lastNonChord=mCursor;
 mCursor +=durBeats;
 }
-if(isRest)return;
-var stEl=node.querySelector('pitch > step');
-var step=stEl&&stEl.textContent?stEl.textContent.trim():'';
-var alEl=node.querySelector('pitch > alter');
-var alter=Number(alEl?alEl.textContent:0)||0;
-var ocEl=node.querySelector('pitch > octave');
-var octave=ocEl&&ocEl.textContent?ocEl.textContent.trim():'';
-var tyEl=node.querySelector('type');
-var noteType=(tyEl&&tyEl.textContent?tyEl.textContent.trim():'')||'';
-var midi=pitchToMidi(step,alter,octave);
-if(midi==null)return;
+if(nd.isRest)continue;
+var midi=pitchToMidi(nd.step,nd.alter,nd.octave);
+if(midi==null)continue;
 mNotes.push({
-noteIndex:globalNoteIdx++,midi:midi,step:step,alter:alter,
-octave:Number(octave),noteType:noteType,startBeat:startBeat,
+noteIndex:globalNoteIdx++,midi:midi,step:nd.step,alter:nd.alter,
+octave:Number(nd.octave),noteType:nd.noteType,startBeat:startBeat,
 durBeats:durBeats,playDurBeats:durBeats
 });
 }
-});
-if(!mNotes.length)return;
+}
+if(!mNotes.length)continue;
 var holdNote=mNotes[0];
 var holdCutoff=holdNote.startBeat + holdNote.durBeats;
 var openingHarm=null;
 var relHarms=[];
-mHarms.forEach(function(h){
+for(var hi=0;hi<mHarms.length;hi++){
+var h=mHarms[hi];
 if(!openingHarm&&h.startBeat<=holdNote.startBeat + 0.05){
 openingHarm=h;
 }else{
@@ -3199,18 +4268,20 @@ harmIndex:h.index,label:h.label,midiNotes:h.midiNotes,
 startBeat:Math.max(0,h.startBeat - holdCutoff)
 });
 }
-});
-var relNotes=mNotes.slice(1).map(function(n){
-return{
-noteIndex:n.noteIndex,midi:n.midi,step:n.step,alter:n.alter,
-octave:n.octave,noteType:n.noteType||'quarter',
-startBeat:Math.max(0,n.startBeat - holdCutoff),
-durBeats:n.durBeats,playDurBeats:n.playDurBeats
+}
+var relNotes=new Array(mNotes.length - 1);
+for(var rni=1;rni<mNotes.length;rni++){
+var rn=mNotes[rni];
+relNotes[rni - 1]={
+noteIndex:rn.noteIndex,midi:rn.midi,step:rn.step,alter:rn.alter,
+octave:rn.octave,noteType:rn.noteType||'quarter',
+startBeat:Math.max(0,rn.startBeat - holdCutoff),
+durBeats:rn.durBeats,playDurBeats:rn.playDurBeats
 };
-});
+}
 var relTotal=Math.max(0.5,mCursor - holdCutoff);
 out.push({
-measureIndex:mIdx,
+measureIndex:curMIdx,
 hold:{
 midi:holdNote.midi,step:holdNote.step,alter:holdNote.alter,octave:holdNote.octave,
 noteType:holdNote.noteType||'whole',noteIndex:holdNote.noteIndex,
@@ -3220,7 +4291,10 @@ harmIndex:openingHarm?openingHarm.index:-1
 },
 release:{notes:relNotes,harmonies:relHarms,totalBeats:relTotal}
 });
-});
+}
+if(canCache){
+psalmXmlCache.set(xmlStr,clonePsalmMeasures(out));
+}
 return out;
 }
 function clearScoreTimers(){
@@ -3297,11 +4371,13 @@ if(Number.isFinite(holdData.midi)){
 scheduleSharedVoice(holdData.midi,baseAudioTime,holdDurSec,0.86*vs,'soprano');
 }
 }
-function beginHoldNow(measureData,options){
+function beginHoldNow(measureData,options,myHoldToken){
 var includeChords=options.includeChords!==false;
 triggerHoldSound(measureData.hold,includeChords,1.0);
 var scheduleRefresh=function(){
 holdRefreshTimer=setTimeout(function(){
+holdRefreshTimer=null;
+if(myHoldToken!==holdToken)return;
 var a=hm();
 if(a)a.releasePianoNaturally();
 triggerHoldSound(measureData.hold,includeChords,0.72);
@@ -3331,12 +4407,12 @@ isPlayingScore=false;
 activeStopCallback=null;
 a.ensurePianoReady(2400).then(function(ctx){
 if(myHoldToken!==holdToken||!ctx)return;
-beginHoldNow(measureData,opts);
+beginHoldNow(measureData,opts,myHoldToken);
 });
 }
 function releaseChantHold(measureData,options){
 var opts=options||{};
-holdToken++;
+var myReleaseToken=++holdToken;
 if(!measureData||!measureData.release){
 if(typeof opts.onDone==='function')opts.onDone();
 return 0;
@@ -3370,11 +4446,11 @@ relIdx:idx,relCount:rel.notes.length,visDurMs:Math.round(visDurSec*1000)
 };
 scheduleSharedVoice(n.midi,baseAudioTime + startSec,soundDurSec,0.85,'soprano');
 if(typeof opts.onNoteStart==='function'){
-var tOn=setTimeout(function(){activeTimers.delete(tOn);opts.onNoteStart(n.noteIndex,noteMeta);},startMs);
+var tOn=setTimeout(function(){activeTimers.delete(tOn);if(myReleaseToken===holdToken)opts.onNoteStart(n.noteIndex,noteMeta);},startMs);
 activeTimers.add(tOn);
 }
 if(typeof opts.onNoteEnd==='function'){
-var tOff=setTimeout(function(){activeTimers.delete(tOff);opts.onNoteEnd(n.noteIndex,noteMeta);},Math.max(startMs + 80,endMs - 15));
+var tOff=setTimeout(function(){activeTimers.delete(tOff);if(myReleaseToken===holdToken)opts.onNoteEnd(n.noteIndex,noteMeta);},Math.max(startMs + 80,endMs - 15));
 activeTimers.add(tOff);
 }
 });
@@ -3395,11 +4471,11 @@ sorted.forEach(function(m,j){
 scheduleSharedVoice(m,baseAudioTime + startSec + j*STRUM_GAP_SEC,soundDurSec,j===0?0.56:0.46,vTags[j]||('ch' + j));
 });
 if(typeof opts.onHarmStart==='function'&&h.harmIndex>=0){
-var thOn=setTimeout(function(){activeTimers.delete(thOn);opts.onHarmStart(h.harmIndex);},startMs);
+var thOn=setTimeout(function(){activeTimers.delete(thOn);if(myReleaseToken===holdToken)opts.onHarmStart(h.harmIndex);},startMs);
 activeTimers.add(thOn);
 }
 if(typeof opts.onHarmEnd==='function'&&h.harmIndex>=0){
-var thOff=setTimeout(function(){activeTimers.delete(thOff);opts.onHarmEnd(h.harmIndex);},Math.max(startMs + 100,endMs - 15));
+var thOff=setTimeout(function(){activeTimers.delete(thOff);if(myReleaseToken===holdToken)opts.onHarmEnd(h.harmIndex);},Math.max(startMs + 100,endMs - 15));
 activeTimers.add(thOff);
 }
 });
@@ -3407,7 +4483,7 @@ activeTimers.add(thOff);
 var doneDelay=Math.max(320,maxEndMs + 180);
 var tDone=setTimeout(function(){
 activeTimers.delete(tDone);
-if(typeof opts.onDone==='function')opts.onDone();
+if(myReleaseToken===holdToken&&typeof opts.onDone==='function')opts.onDone();
 },doneDelay);
 activeTimers.add(tDone);
 return doneDelay;
@@ -3445,11 +4521,11 @@ noteType:n.noteType||'quarter',isHold:false,isAntiphon:true,
 noteIdx:idx,totalNotes:scoreData.notes.length,visDurMs:Math.round(visDurSec*1000)
 };
 if(typeof opts.onNoteStart==='function'){
-var tOn=setTimeout(function(){activeTimers.delete(tOn);if(isPlayingScore)opts.onNoteStart(idx,noteMeta);},startMs);
+var tOn=setTimeout(function(){activeTimers.delete(tOn);if(isPlayingScore&&myPlayToken===playToken)opts.onNoteStart(idx,noteMeta);},startMs);
 activeTimers.add(tOn);
 }
 if(typeof opts.onNoteEnd==='function'){
-var tOff=setTimeout(function(){activeTimers.delete(tOff);opts.onNoteEnd(idx,noteMeta);},Math.max(startMs + 80,endMs - 20));
+var tOff=setTimeout(function(){activeTimers.delete(tOff);if(isPlayingScore&&myPlayToken===playToken)opts.onNoteEnd(idx,noteMeta);},Math.max(startMs + 80,endMs - 20));
 activeTimers.add(tOff);
 }
 });
@@ -3468,11 +4544,11 @@ sorted.forEach(function(m,j){
 scheduleSharedVoice(m,baseAudioTime + startSec + j*STRUM_GAP_SEC,chordDurSec*0.96,j===0?0.56:0.46,vTags[j]||('ch' + j));
 });
 if(typeof opts.onHarmStart==='function'){
-var thOn=setTimeout(function(){activeTimers.delete(thOn);if(isPlayingScore)opts.onHarmStart(hIdx);},startMs);
+var thOn=setTimeout(function(){activeTimers.delete(thOn);if(isPlayingScore&&myPlayToken===playToken)opts.onHarmStart(hIdx);},startMs);
 activeTimers.add(thOn);
 }
 if(typeof opts.onHarmEnd==='function'){
-var thOff=setTimeout(function(){activeTimers.delete(thOff);opts.onHarmEnd(hIdx);},Math.max(startMs + 120,endMs - 20));
+var thOff=setTimeout(function(){activeTimers.delete(thOff);if(isPlayingScore&&myPlayToken===playToken)opts.onHarmEnd(hIdx);},Math.max(startMs + 120,endMs - 20));
 activeTimers.add(thOff);
 }
 });
@@ -3490,7 +4566,7 @@ activeTimers.delete(tDone);
 if(myPlayToken===playToken&&typeof opts.onComplete==='function'){
 try{opts.onComplete();}catch(_){}
 }
-stopScore();
+if(myPlayToken===playToken)stopScore();
 },totalDurationMs);
 activeTimers.add(tDone);
 });
@@ -3797,10 +4873,86 @@ return(
 '</svg>'
 );
 }
+var _hasMap=typeof Map!=='undefined';
+function BoundedCache(maxSize){
+this.max=maxSize||256;
+if(_hasMap){
+this.map=new Map();
+}else{
+this.map=Object.create(null);
+this.keys=[];
+this.head=0;
+}
+}
+BoundedCache.prototype.get=function(k){
+if(_hasMap)return this.map.get(k);
+return this.map[k];
+};
+BoundedCache.prototype.has=function(k){
+if(_hasMap)return this.map.has(k);
+return Object.prototype.hasOwnProperty.call(this.map,k);
+};
+BoundedCache.prototype.set=function(k,v){
+if(_hasMap){
+var m=this.map;
+if(!m.has(k)&&m.size>=this.max){
+var oldK=m.keys().next().value;
+if(oldK!==undefined)m.delete(oldK);
+}
+m.set(k,v);
+return v;
+}
+if(!Object.prototype.hasOwnProperty.call(this.map,k)){
+this.keys.push(k);
+if(this.keys.length - this.head>this.max){
+var oldKey=this.keys[this.head++];
+delete this.map[oldKey];
+if(this.head>256&&this.head*2>=this.keys.length){
+this.keys=this.keys.slice(this.head);
+this.head=0;
+}
+}
+}
+this.map[k]=v;
+return v;
+};
+BoundedCache.prototype.clear=function(){
+if(_hasMap){
+this.map.clear();
+}else{
+this.map=Object.create(null);
+this.keys.length=0;
+this.head=0;
+}
+};
+function dateIntKey(d){
+return d.getFullYear()*10000 +(d.getMonth()+ 1)*100 + d.getDate();
+}
+function getWeakBucket(wm,obj,fallback,maxSize){
+if(obj&&typeof obj==='object'&&wm){
+var b=wm.get(obj);
+if(!b){
+b=new BoundedCache(maxSize||512);
+wm.set(obj,b);
+}
+return b;
+}
+return fallback;
+}
+var _easterCache=new BoundedCache(128);
+var _advent1Cache=new BoundedCache(128);
+var _dailySeasonCache=new BoundedCache(512);
+var _dailyLectWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _dailyLectFallback=new BoundedCache(256);
+var _dailyPsalmsWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _dailyPsalmsFallback=new BoundedCache(256);
 function computeEaster(year){
-var a=year % 19;
-var b=Math.floor(year / 100);
-var c=year % 100;
+var y=Number(year);
+var cachedMs=_easterCache.get(y);
+if(cachedMs!==undefined)return new Date(cachedMs);
+var a=y % 19;
+var b=Math.floor(y / 100);
+var c=y % 100;
 var d=Math.floor(b / 4);
 var e=b % 4;
 var f=Math.floor((b + 8)/ 25);
@@ -3812,7 +4964,9 @@ var l=(32 + 2*e + 2*i - h - k)% 7;
 var m=Math.floor((a + 11*h + 22*l)/ 451);
 var month=Math.floor((h + l - 7*m + 114)/ 31);
 var day=((h + l - 7*m + 114)% 31)+ 1;
-return new Date(year,month - 1,day);
+var dt=new Date(y,month - 1,day);
+_easterCache.set(y,dt.getTime());
+return dt;
 }
 function addDays(dateObj,n){
 return new Date(dateObj.getFullYear(),dateObj.getMonth(),dateObj.getDate()+ n);
@@ -3823,10 +4977,15 @@ var utcB=Date.UTC(b.getFullYear(),b.getMonth(),b.getDate());
 return Math.round((utcA - utcB)/ 86400000);
 }
 function getAdvent1(year){
-var xmas=new Date(year,11,25);
+var y=Number(year);
+var cachedMs=_advent1Cache.get(y);
+if(cachedMs!==undefined)return new Date(cachedMs);
+var xmas=new Date(y,11,25);
 var dow=xmas.getDay();
 var sundayBefore=dow===0?addDays(xmas,-7):addDays(xmas,-dow);
-return addDays(sundayBefore,-21);
+var dt=addDays(sundayBefore,-21);
+_advent1Cache.set(y,dt.getTime());
+return dt;
 }
 function pad2(n){
 return n<10?'0' + n:String(n);
@@ -3840,7 +4999,13 @@ return pad2(d.getMonth()+ 1)+ '-' + pad2(d.getDate());
 function parseISODateLocal(isoStr){
 var m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(isoStr||'');
 if(!m)return new Date();
-return new Date(Number(m[1]),Number(m[2])- 1,Number(m[3]));
+var y=Number(m[1]);
+var mo=Number(m[2]);
+var dy=Number(m[3]);
+if(y<1900||y>2200||mo<1||mo>12||dy<1||dy>31)return new Date();
+var dt=new Date(y,mo - 1,dy);
+if(dt.getFullYear()!==y||dt.getMonth()!==mo - 1||dt.getDate()!==dy)return new Date();
+return dt;
 }
 function formatSpanishDate(d){
 try{
@@ -3857,55 +5022,78 @@ if(hour>=13&&hour<21)return 'evening';
 return 'night';
 }
 function resolveDailyLectionary(dateObj,calendar){
+if(!dateObj||!calendar||!calendar.lectionary)return null;
+var bucket=getWeakBucket(_dailyLectWM,calendar,_dailyLectFallback,512);
+var dKey=dateIntKey(dateObj);
+var cached=bucket.get(dKey);
+if(cached!==undefined)return cached;
 var y=dateObj.getFullYear();
 var easter=computeEaster(y);
 var dEaster=diffDays(dateObj,easter);
+var out=null;
 if(dEaster>=-46&&dEaster<=56){
-var mov=calendar.lectionary.movable[String(dEaster)];
-if(mov)return{source:'movable',dEaster:dEaster,entry:mov};
+var mov=calendar.lectionary.movable&&calendar.lectionary.movable[String(dEaster)];
+if(mov)out={source:'movable',dEaster:dEaster,entry:mov};
 }
+if(!out){
 var mmdd=formatMmDd(dateObj);
-var fix=calendar.lectionary.fixed[mmdd];
-if(fix)return{source:'fixed',dEaster:dEaster,mmdd:mmdd,entry:fix};
-return null;
+var fix=calendar.lectionary.fixed&&calendar.lectionary.fixed[mmdd];
+if(fix)out={source:'fixed',dEaster:dEaster,mmdd:mmdd,entry:fix};
+}
+bucket.set(dKey,out);
+return out;
+}
+function dateAdvKey(d){
+return(d.getFullYear()*10000 +(d.getMonth()+ 1)*100 + d.getDate())*2 +(activeAdventColor==='blue'?1:0);
+}
+function officeIntCode(office){
+if(office==='morning')return 0;
+if(office==='midday')return 1;
+if(office==='evening')return 2;
+if(office==='night')return 3;
+return 4;
 }
 function resolveDailySeason(dateObj){
+var cacheKey=dateAdvKey(dateObj);
+var cached=_dailySeasonCache.get(cacheKey);
+if(cached!==undefined)return cached;
 var y=dateObj.getFullYear();
 var m=dateObj.getMonth()+ 1;
 var d=dateObj.getDate();
 var easter=computeEaster(y);
 var dEaster=diffDays(dateObj,easter);
 var advent1=getAdvent1(y);
+var out;
 if((m===12&&d>=24)||(m===1&&d<=6)){
-return{id:'navidad',psalmTable:'navidad',label:(m===1&&d===6)?'Epifan\u00eda de nuestro Se\u00f1or':'Tiempo de Navidad',color:SEASON_META.navidad.color};
-}
-if(dateObj>=advent1&&(m===11||(m===12&&d<=23))){
-return{id:'adviento',psalmTable:'adviento',label:SEASON_META.adviento.label,color:SEASON_META.adviento.color};
-}
-if(dEaster>=-46&&dEaster<=-8){
-return{id:'cuaresma',psalmTable:'cuaresma',label:SEASON_META.cuaresma.label,color:SEASON_META.cuaresma.color};
-}
-if(dEaster>=-7&&dEaster<=-1){
-return{id:'semana_santa',psalmTable:'cuaresma',label:SEASON_META.semana_santa.label,color:SEASON_META.semana_santa.color};
-}
-if(dEaster>=0&&dEaster<=48){
-return{id:'pascua',psalmTable:'pascua',label:SEASON_META.pascua.label,color:SEASON_META.pascua.color};
-}
-if(dEaster>=49&&dEaster<=55){
-return{id:'pentecostes',psalmTable:'pascua',label:SEASON_META.pentecostes.label,color:SEASON_META.pentecostes.color};
-}
-if(dEaster===56){
-return{id:'trinidad',psalmTable:'general',generalWeek:0,label:'Sant\u00edsima Trinidad',color:SEASON_META.trinidad.color};
-}
-if(dEaster>56){
+out={id:'navidad',psalmTable:'navidad',label:(m===1&&d===6)?'Epifan\u00eda de nuestro Se\u00f1or':'Tiempo de Navidad',color:SEASON_META.navidad.color};
+}else if(dateObj>=advent1&&(m===11||(m===12&&d<=23))){
+out={id:'adviento',psalmTable:'adviento',label:SEASON_META.adviento.label,color:SEASON_META.adviento.color};
+}else if(dEaster>=-46&&dEaster<=-8){
+out={id:'cuaresma',psalmTable:'cuaresma',label:SEASON_META.cuaresma.label,color:SEASON_META.cuaresma.color};
+}else if(dEaster>=-7&&dEaster<=-1){
+out={id:'semana_santa',psalmTable:'cuaresma',label:SEASON_META.semana_santa.label,color:SEASON_META.semana_santa.color};
+}else if(dEaster>=0&&dEaster<=48){
+out={id:'pascua',psalmTable:'pascua',label:SEASON_META.pascua.label,color:SEASON_META.pascua.color};
+}else if(dEaster>=49&&dEaster<=55){
+out={id:'pentecostes',psalmTable:'pascua',label:SEASON_META.pentecostes.label,color:SEASON_META.pentecostes.color};
+}else if(dEaster===56){
+out={id:'trinidad',psalmTable:'general',generalWeek:0,label:'Sant\u00edsima Trinidad',color:SEASON_META.trinidad.color};
+}else if(dEaster>56){
 var trinWeek=Math.floor((dEaster - 56)/ 7)% 4;
-return{id:'trinidad',psalmTable:'general',generalWeek:trinWeek,label:SEASON_META.trinidad.label,color:SEASON_META.trinidad.color};
-}
+out={id:'trinidad',psalmTable:'general',generalWeek:trinWeek,label:SEASON_META.trinidad.label,color:SEASON_META.trinidad.color};
+}else{
 var epStart=new Date(y,0,7);
 var epWeek=Math.max(0,Math.floor(diffDays(dateObj,epStart)/ 7))% 4;
-return{id:'epifania',psalmTable:'general',generalWeek:epWeek,label:SEASON_META.epifania.label,color:SEASON_META.epifania.color};
+out={id:'epifania',psalmTable:'general',generalWeek:epWeek,label:SEASON_META.epifania.label,color:SEASON_META.epifania.color};
+}
+_dailySeasonCache.set(cacheKey,out);
+return out;
 }
 function resolveDailyPsalms(dateObj,office,calendar){
+var bucket=getWeakBucket(_dailyPsalmsWM,calendar,_dailyPsalmsFallback,2048);
+var pKey=dateIntKey(dateObj)*16 + officeIntCode(office)*2 +(activeAdventColor==='blue'?1:0);
+var cached=bucket.get(pKey);
+if(cached!==undefined)return cached;
 var season=resolveDailySeason(dateObj);
 var dow=dateObj.getDay();
 var ps=calendar.psalms;
@@ -3929,7 +5117,9 @@ alt=row.v[1];
 }else if(office==='night'){
 primary=row.v[1];
 }
-return{primary:primary,alt:alt,all:row,season:season};
+var out={primary:primary,alt:alt,all:row,season:season};
+bucket.set(pKey,out);
+return out;
 }
 var ABBREV_TO_BOOK={
 'gn':'G\u00e9nesis','ex':'\u00c9xodo','lv':'Lev\u00edtico','nm':'N\u00fameros','dt':'Deuteronomio',
@@ -4012,6 +5202,7 @@ activeAdventColor=mode==='blue'?'blue':'purple';
 var cKey=getAdventColorKey();
 if(CY_SEASON_INFO&&CY_SEASON_INFO.adviento)CY_SEASON_INFO.adviento.color=cKey;
 if(SEASON_META&&SEASON_META.adviento)SEASON_META.adviento.color=cKey==='blue'?'#1e3a8a':'#59204e';
+_dailySeasonCache.clear();
 }
 syncAdventColorMaps(activeAdventColor);
 var CY_SEASON_DISPLAY={
@@ -4144,20 +5335,31 @@ if(dayId.indexOf('trin-')===0)return dayId.slice(5)+ '.\u00ba Trinidad';
 return dayId;
 }
 var _cyTimelineCache=typeof WeakMap!=='undefined'?new WeakMap():null;
-var _cyNullDataCache={};
+var _cyNullDataCache=new BoundedCache(32);
+var _cyTimelineByIsoWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _cySurroundWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _cySurroundFallback=new BoundedCache(256);
+var _cyBannerWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _cyBannerFallback=new BoundedCache(256);
+var _cyCommemWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _cyCommemFallback=new BoundedCache(256);
+function findTimelineItemByIso(tl,targetIso){
+if(!tl)return null;
+if(_cyTimelineByIsoWM){
+var idxMap=_cyTimelineByIsoWM.get(tl);
+if(idxMap)return idxMap[targetIso]||null;
+}
+var items=tl.items||[];
+for(var i=0;i<items.length;i++){
+if(items[i].iso===targetIso)return items[i];
+}
+return null;
+}
 function buildChurchYearTimeline(startYear,cyData){
 var cacheKey=startYear + '|' + getAdventColorKey();
-var bucket=null;
-if(cyData&&typeof cyData==='object'&&_cyTimelineCache){
-bucket=_cyTimelineCache.get(cyData);
-if(!bucket){
-bucket={};
-_cyTimelineCache.set(cyData,bucket);
-}
-}else if(!cyData){
-bucket=_cyNullDataCache;
-}
-if(bucket&&bucket[cacheKey])return bucket[cacheKey];
+var bucket=getWeakBucket(_cyTimelineCache,cyData,_cyNullDataCache,32);
+var cachedTl=bucket.get(cacheKey);
+if(cachedTl)return cachedTl;
 var endYear=startYear + 1;
 var advent1=getAdvent1(startYear);
 var nextAdvent1=getAdvent1(endYear);
@@ -4357,45 +5559,41 @@ nextAdvent1:nextAdvent1,
 totalDays:totalDays,
 items:items
 };
-if(bucket)bucket[cacheKey]=built;
+if(_cyTimelineByIsoWM)_cyTimelineByIsoWM.set(built,byIso);
+bucket.set(cacheKey,built);
 return built;
 }
 function getSurroundingSundays(dateObj,cyData){
+var sCacheKey=dateAdvKey(dateObj);
+var sBucket=getWeakBucket(_cySurroundWM,cyData,_cySurroundFallback,512);
+var sCached=sBucket.get(sCacheKey);
+if(sCached!==undefined)return sCached;
 var d=new Date(dateObj.getFullYear(),dateObj.getMonth(),dateObj.getDate());
 var info=getChurchYearInfo(d);
-var prevSunDate=d.getDay()===0?addDays(d,-7):addDays(d,-d.getDay());
-var nextSunDate=d.getDay()===0?addDays(d,7):addDays(d,7 - d.getDay());
+var dow=d.getDay();
+var prevSunDate=dow===0?addDays(d,-7):addDays(d,-dow);
+var nextSunDate=dow===0?addDays(d,7):addDays(d,7 - dow);
 var mainTl=buildChurchYearTimeline(info.startYear,cyData);
 var prevTl=(prevSunDate<mainTl.advent1)?buildChurchYearTimeline(info.startYear - 1,cyData):mainTl;
 var nextTl=(nextSunDate>=mainTl.nextAdvent1)?buildChurchYearTimeline(info.startYear + 1,cyData):mainTl;
-function findByDate(tl,targetDate){
-var targetIso=formatDateISO(targetDate);
-for(var i=0;i<tl.items.length;i++){
-if(tl.items[i].iso===targetIso)return tl.items[i];
-}
-return null;
-}
-return{
+var out={
 churchYear:info,
 timeline:mainTl,
-prevSunday:findByDate(prevTl,prevSunDate),
-currentSunday:d.getDay()===0?findByDate(mainTl,d):null,
-nextSunday:findByDate(nextTl,nextSunDate)
+prevSunday:findTimelineItemByIso(prevTl,formatDateISO(prevSunDate)),
+currentSunday:dow===0?findTimelineItemByIso(mainTl,formatDateISO(d)):null,
+nextSunday:findTimelineItemByIso(nextTl,formatDateISO(nextSunDate))
 };
+sBucket.set(sCacheKey,out);
+return out;
 }
 function getChurchYearBannerInfo(dateObj,cyData){
+var bCacheKey=dateAdvKey(dateObj);
+var bBucket=getWeakBucket(_cyBannerWM,cyData,_cyBannerFallback,512);
+var bCached=bBucket.get(bCacheKey);
+if(bCached!==undefined)return bCached;
 var d=new Date(dateObj.getFullYear(),dateObj.getMonth(),dateObj.getDate());
 var sur=getSurroundingSundays(d,cyData);
-var timeline=sur.timeline;
-var items=timeline?timeline.items:[];
-var targetIso=formatDateISO(d);
-var todayItem=null;
-for(var i=0;i<items.length;i++){
-if(items[i].iso===targetIso){
-todayItem=items[i];
-break;
-}
-}
+var todayItem=findTimelineItemByIso(sur.timeline,formatDateISO(d));
 var weekSunday=sur.currentSunday||sur.prevSunday;
 var dailySeason=resolveDailySeason(d);
 var dEaster=diffDays(d,computeEaster(d.getFullYear()));
@@ -4453,7 +5651,7 @@ var seasonFocus=CY_SEASON_FOCUS[activeSeasonId]||'';
 var colorName=(activeSeasonId==='adviento'&&activeColorKey==='purple')
 ?'Morado o Azul'
 :(CY_COLOR_NAMES[activeColorKey]||'Verde');
-return{
+var out={
 weekTitle:weekTitle,
 seasonId:activeSeasonId,
 seasonDisplay:seasonDisplay,
@@ -4462,20 +5660,18 @@ colorKey:activeColorKey,
 colorName:colorName,
 feastNote:feastNote
 };
+bBucket.set(bCacheKey,out);
+return out;
 }
 function resolveTodayCommemoration(d,cyData){
 if(!d||!cyData||!cyData.bios)return null;
 var bios=cyData.bios;
+var cKey=dateAdvKey(d);
+var cBucket=getWeakBucket(_cyCommemWM,cyData,_cyCommemFallback,512);
+var cCached=cBucket.get(cKey);
+if(cCached!==undefined)return cCached;
 var sur=getSurroundingSundays(d,cyData);
-var items=(sur&&sur.timeline&&sur.timeline.items)?sur.timeline.items:[];
-var targetIso=formatDateISO(d);
-var todayItem=null;
-for(var i=0;i<items.length;i++){
-if(items[i].iso===targetIso){
-todayItem=items[i];
-break;
-}
-}
+var todayItem=findTimelineItemByIso(sur.timeline,formatDateISO(d));
 var matchId=null;
 if(todayItem){
 if(todayItem.dayId&&bios[todayItem.dayId]){
@@ -4492,9 +5688,12 @@ matchId='nochebuena';
 matchId='sabado-santo';
 }
 }
-if(!matchId||!bios[matchId])return null;
+if(!matchId||!bios[matchId]){
+cBucket.set(cKey,null);
+return null;
+}
 var entry=bios[matchId];
-return{
+var out={
 id:matchId,
 t:entry.t||'',
 h:entry.h||'',
@@ -4502,6 +5701,8 @@ b:Array.isArray(entry.b)?entry.b:[],
 p:entry.p||'',
 k:entry.k||'c'
 };
+cBucket.set(cKey,out);
+return out;
 }
 function polarToXY(cx,cy,r,deg){
 var rad=(deg - 90)*Math.PI / 180;
@@ -4527,59 +5728,90 @@ var p1=polarToXY(cx,cy,r,a0);
 var p2=polarToXY(cx,cy,r,a1);
 return 'M' + p1.x + ' ' + p1.y + ' A' + r + ' ' + r + ' 0 ' + large + ' 1 ' + p2.x + ' ' + p2.y;
 }
+var _escHtmlCheckRe=/[&<>"]/;
 function escapeHtml(str){
-return String(str==null?'':str)
+var s=str==null?'':(typeof str==='string'?str:String(str));
+if(!_escHtmlCheckRe.test(s))return s;
+return s
 .replace(/&/g,'&amp;')
 .replace(/</g,'&lt;')
 .replace(/>/g,'&gt;')
 .replace(/"/g,'&quot;');
 }
+var _formatPointedTrue=new BoundedCache(2048);
+var _formatPointedFalse=new BoundedCache(2048);
+var _splitHalfTrue=new BoundedCache(2048);
+var _splitHalfFalse=new BoundedCache(2048);
+var _psalmSlugWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _psalmSlugFallback=new BoundedCache(256);
+var _psalterSearchIdxWM=typeof WeakMap!=='undefined'?new WeakMap():null;
 function formatPointed(str,showPointing){
 if(!str)return '';
+var cache=showPointing?_formatPointedTrue:_formatPointedFalse;
+var cached=cache.get(str);
+if(cached!==undefined)return cached;
+var out;
 if(!showPointing){
-var unpointed=str.replace(/-\s*\|\s*/g,'').replace(/[|*]/g,'').replace(/[ \t]+/g,' ').replace(/ \n/g,'\n');
-return escapeHtml(unpointed);
+var unpointed=str.indexOf('-')!==-1||str.indexOf('|')!==-1||str.indexOf('*')!==-1
+?str.replace(/-\s*\|\s*/g,'').replace(/[|*]/g,'').replace(/[ \t]+/g,' ').replace(/ \n/g,'\n')
+:str;
+out=escapeHtml(unpointed);
+}else{
+var esc=escapeHtml(str);
+out=(esc.indexOf('|')!==-1||esc.indexOf('*')!==-1)
+?esc.replace(/(\||\*)/g,'<span class="od-pmark">$1</span>')
+:esc;
 }
-return escapeHtml(str).replace(/(\||\*)/g,'<span class="od-pmark">$1</span>');
+cache.set(str,out);
+return out;
 }
 function splitPointedHalfVerse(lineStr,showPointing){
-var line=String(lineStr||'').trim();
+var raw=lineStr||'';
+var cache=showPointing?_splitHalfTrue:_splitHalfFalse;
+var cached=cache.get(raw);
+if(cached!==undefined)return cached;
+var line=(typeof raw==='string'?raw:String(raw)).trim();
 var barIdx=line.indexOf('|');
-var before,after;
+var before,after,out;
 if(barIdx>=0){
 before=line.slice(0,barIdx);
 after=line.slice(barIdx + 1);
 if(showPointing){
-return{
+out={
 holdHtml:escapeHtml(before),
 releaseHtml:'<span class="od-pmark">|</span>' + formatPointed(after,true)
 };
-}
+}else{
 var cleanBefore=before.replace(/[ \t]+$/,'');
 var cleanAfter=after.replace(/^\s+/,'').replace(/\*/g,'').replace(/[ \t]+/g,' ');
-if(cleanBefore.slice(-1)==='-'){
+if(cleanBefore.charCodeAt(cleanBefore.length - 1)===45){
 cleanBefore=cleanBefore.slice(0,-1);
 }else if(cleanBefore&&cleanAfter){
 cleanBefore +=' ';
 }
-return{
+out={
 holdHtml:escapeHtml(cleanBefore),
 releaseHtml:escapeHtml(cleanAfter)
 };
 }
+}else{
 var stripped=showPointing?line:line.replace(/\*/g,'').replace(/[ \t]+/g,' ');
 var words=stripped.split(/\s+/);
 if(words.length>=3){
 var pivot=words.length - 2;
-return{
+out={
 holdHtml:escapeHtml(words.slice(0,pivot).join(' ')+ ' '),
 releaseHtml:formatPointed(words.slice(pivot).join(' '),showPointing)
 };
-}
-return{
+}else{
+out={
 holdHtml:formatPointed(stripped,showPointing),
 releaseHtml:''
 };
+}
+}
+cache.set(raw,out);
+return out;
 }
 function parseVerseSet(verseRangeStr){
 if(!verseRangeStr)return null;
@@ -4606,24 +5838,31 @@ return any?set:null;
 }
 function resolvePsalmSlug(psalmRef,psalterIndex){
 var str=String(psalmRef||'').trim();
+var bucket=getWeakBucket(_psalmSlugWM,psalterIndex,_psalmSlugFallback,256);
+var cached=bucket.get(str);
+if(cached!==undefined)return cached;
 var m=/^(\d+)(?::(.+))?$/.exec(str);
-if(!m)return null;
+var out=null;
+if(m){
 var num=Number(m[1]);
 var rangePart=m[2]||'';
 if(num===119){
 var vStartMatch=/^(\d+)/.exec(rangePart);
 var vStart=vStartMatch?Number(vStartMatch[1]):1;
-if(vStart<=8)return 'salmo-119-001';
-if(vStart<=16)return 'salmo-119-009';
-if(vStart>=33&&vStart<=40)return 'salmo-119';
-if(vStart>=105&&vStart<=112)return 'salmo-119-105';
-if(vStart>=129&&vStart<=136)return 'salmo-119-129';
-if(vStart>=145&&vStart<=152)return 'salmo-119-145';
-return null;
-}
+if(vStart<=8)out='salmo-119-001';
+else if(vStart<=16)out='salmo-119-009';
+else if(vStart>=33&&vStart<=40)out='salmo-119';
+else if(vStart>=105&&vStart<=112)out='salmo-119-105';
+else if(vStart>=129&&vStart<=136)out='salmo-119-129';
+else if(vStart>=145&&vStart<=152)out='salmo-119-145';
+}else{
 var pad=num<10?'00' + num:(num<100?'0' + num:String(num));
 var slug='salmo-' + pad;
-return(psalterIndex&&psalterIndex[slug])?slug:null;
+out=(psalterIndex&&psalterIndex[slug])?slug:null;
+}
+}
+bucket.set(str,out);
+return out;
 }
 function psalmCoversRequestedRange(psalmDoc,requestedRef){
 var requestedSet=parseVerseSet(requestedRef);
@@ -4698,6 +5937,33 @@ main:String(t[0]||''),
 sub:t[0]===119?String(t[1]):''
 };
 }
+function getPsalterSearchIndex(psalterIndex){
+if(_psalterSearchIdxWM){
+var cached=_psalterSearchIdxWM.get(psalterIndex);
+if(cached)return cached;
+}
+var sortedSlugs=sortPsalmSlugs(Object.keys(psalterIndex));
+var entries=new Array(sortedSlugs.length);
+for(var i=0;i<sortedSlugs.length;i++){
+var slug=sortedSlugs[i];
+var meta=psalterIndex[slug];
+if(!meta){entries[i]=null;continue;}
+var tuple=getPsalmSortTuple(slug);
+var modeStr=MODE_LABELS[meta.m]||meta.m||'';
+entries[i]={
+slug:slug,
+num:tuple[0],
+hasAnt:Boolean(meta.a),
+isClassic:Boolean(CLASSIC_PSALM_SET[slug]),
+mode:meta.m||'',
+hay:stripAccentsLower(
+tuple[0]+ ' ' +(meta.t||'')+ ' ' +(meta.inc||'')+ ' ' +(meta.at||'')+ ' ' + modeStr
+)
+};
+}
+if(_psalterSearchIdxWM)_psalterSearchIdxWM.set(psalterIndex,entries);
+return entries;
+}
 function filterPsalms(psalterIndex,opts){
 if(!psalterIndex)return[];
 var o=opts||{};
@@ -4707,30 +5973,24 @@ var qNorm=stripAccentsLower(o.query||'');
 var qNum=/^\d+$/.test(qNorm)?Number(qNorm):null;
 var favs=o.favoritesSet||{};
 var today=o.todaySlugs||{};
-var allSlugs=sortPsalmSlugs(Object.keys(psalterIndex));
+var entries=getPsalterSearchIndex(psalterIndex);
 var out=[];
-for(var i=0;i<allSlugs.length;i++){
-var slug=allSlugs[i];
-var meta=psalterIndex[slug];
-if(!meta)continue;
-if(tab==='antiphon'&&!meta.a)continue;
-if(tab==='favorites'&&!favs[slug])continue;
-if(tab==='classics'&&!CLASSIC_PSALM_SET[slug])continue;
-if(tab==='today'&&!today[slug])continue;
-if(tab==='modes'&&modeFilter&&meta.m!==modeFilter)continue;
+for(var i=0;i<entries.length;i++){
+var e=entries[i];
+if(!e)continue;
+if(tab==='antiphon'&&!e.hasAnt)continue;
+if(tab==='favorites'&&!favs[e.slug])continue;
+if(tab==='classics'&&!e.isClassic)continue;
+if(tab==='today'&&!today[e.slug])continue;
+if(tab==='modes'&&modeFilter&&e.mode!==modeFilter)continue;
 if(qNorm){
-var tuple=getPsalmSortTuple(slug);
-var modeStr=MODE_LABELS[meta.m]||meta.m||'';
-var hay=stripAccentsLower(
-tuple[0]+ ' ' +(meta.t||'')+ ' ' +(meta.inc||'')+ ' ' +(meta.at||'')+ ' ' + modeStr
-);
 if(qNum!==null){
-if(tuple[0]!==qNum&&hay.indexOf(qNorm)===-1)continue;
-}else if(hay.indexOf(qNorm)===-1){
+if(e.num!==qNum&&e.hay.indexOf(qNorm)===-1)continue;
+}else if(e.hay.indexOf(qNorm)===-1){
 continue;
 }
 }
-out.push(slug);
+out.push(e.slug);
 }
 return out;
 }
@@ -4757,29 +6017,52 @@ return null;
 }
 function setCachedBible(passageKey,html){
 try{
+var fullKey=CACHE_PREFIX + passageKey;
+var payload=JSON.stringify({ts:Date.now(),html:html});
 var keys=[];
 for(var i=0;i<localStorage.length;i++){
 var k=localStorage.key(i);
-if(k&&k.indexOf(CACHE_PREFIX)===0)keys.push(k);
+if(k&&k.indexOf(CACHE_PREFIX)===0&&k!==fullKey)keys.push(k);
 }
-if(keys.length>=CACHE_MAX_ENTRIES){
-var oldestKey=null;
-var oldestTs=Infinity;
+var parsedItems=null;
+function loadSortedOldest(){
+if(parsedItems)return parsedItems;
+parsedItems=[];
 for(var j=0;j<keys.length;j++){
+var ts=0;
 try{
 var item=JSON.parse(localStorage.getItem(keys[j]));
-if(!item||(item.ts||0)<oldestTs){
-oldestTs=(item&&item.ts)||0;
-oldestKey=keys[j];
-}
+ts=(item&&Number(item.ts))||0;
 }catch(_){
-oldestKey=keys[j];
-break;
+ts=-1;
+}
+parsedItems.push({key:keys[j],ts:ts});
+}
+parsedItems.sort(function(a,b){return a.ts - b.ts;});
+return parsedItems;
+}
+if(keys.length>=CACHE_MAX_ENTRIES){
+var oldList=loadSortedOldest();
+while(oldList.length>=CACHE_MAX_ENTRIES){
+var drop=oldList.shift();
+try{localStorage.removeItem(drop.key);}catch(_){}
 }
 }
-if(oldestKey)localStorage.removeItem(oldestKey);
+try{
+localStorage.setItem(fullKey,payload);
+}catch(writeErr){
+var retryList=loadSortedOldest();
+var evicted=0;
+while(retryList.length>0&&evicted<6){
+var dropR=retryList.shift();
+try{localStorage.removeItem(dropR.key);}catch(_){}
+evicted++;
+try{
+localStorage.setItem(fullKey,payload);
+return;
+}catch(_){}
 }
-localStorage.setItem(CACHE_PREFIX + passageKey,JSON.stringify({ts:Date.now(),html:html}));
+}
 }catch(_){}
 }
 function sanitizeBibleHtml(rawHtml){
@@ -4797,8 +6080,47 @@ if(attrs[a].name.indexOf('on')===0)all[j].removeAttribute(attrs[a].name);
 }
 return doc.body.innerHTML.replace(/<\/sup>\s+/gi,'</sup>');
 }
+var _latin1RangeRe=/[\u00c0-\u00ff]/g;
+var _latinFoldLut=new Array(256);
+(function(){
+var map={
+192:'a',193:'a',194:'a',195:'a',196:'a',197:'a',
+200:'e',201:'e',202:'e',203:'e',
+204:'i',205:'i',206:'i',207:'i',
+209:'n',
+210:'o',211:'o',212:'o',213:'o',214:'o',
+217:'u',218:'u',219:'u',220:'u',
+221:'y',199:'c',
+224:'a',225:'a',226:'a',227:'a',228:'a',229:'a',
+232:'e',233:'e',234:'e',235:'e',
+236:'i',237:'i',238:'i',239:'i',
+241:'n',
+242:'o',243:'o',244:'o',245:'o',246:'o',
+249:'u',250:'u',251:'u',252:'u',
+253:'y',255:'y',231:'c'
+};
+for(var i=0;i<256;i++){
+_latinFoldLut[i]=map[i]||String.fromCharCode(i).toLowerCase();
+}
+})();
+function _foldLatinChar(c){
+return _latinFoldLut[c.charCodeAt(0)];
+}
+function fastFoldHaystack(str){
+if(!str)return '';
+var s=typeof str==='string'?str:String(str);
+return s.toLowerCase().replace(_latin1RangeRe,_foldLatinChar);
+}
+var _multiSpaceRe=/\s{2,}/;
 function stripAccentsLower(str){
-return String(str||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/\s+/g,' ').trim();
+if(!str)return '';
+var s=typeof str==='string'?str:String(str);
+if(!s)return '';
+var low=s.toLowerCase().replace(_latin1RangeRe,_foldLatinChar);
+if(!_multiSpaceRe.test(low)&&low.indexOf('\t')===-1&&low.indexOf('\n')===-1){
+return low.trim();
+}
+return low.replace(/\s+/g,' ').trim();
 }
 function parseQueryForBolls(query){
 var m=/^((?:[123]\s+)?[A-Za-z\u00c1\u00c9\u00cd\u00d3\u00da\u00dc\u00d1\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1]+(?:\s+de\s+[A-Za-z\u00c1\u00c9\u00cd\u00d3\u00da\u00dc\u00d1\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1]+)?)\s+(.+)$/.exec(String(query||'').trim());
@@ -4850,8 +6172,15 @@ var m=/data-asset-url=["']([^"']+)["']/i.exec(body)
 ||/(https:\/\/static1\.squarespace\.com\/[^"'\s<>]+\.(?:mp3|m4a|ogg|wav)(?:\?[^"'\s<>]*)?)/i.exec(body);
 return m&&m[1]?m[1].replace(/&amp;/g,'&').trim():null;
 }
+var _expandHymnWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _suggByKeyWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _hymnCatListWM=typeof WeakMap!=='undefined'?new WeakMap():null;
 function expandHymnLibrary(raw){
 if(!raw||!Array.isArray(raw.hymns))return null;
+if(_expandHymnWM){
+var cachedLib=_expandHymnWM.get(raw);
+if(cachedLib)return cachedLib;
+}
 var cats=Array.isArray(raw.cats)?raw.cats:[];
 var hod=raw.hod||{};
 var list=[];
@@ -4860,6 +6189,7 @@ var byHlNum={};
 for(var i=0;i<raw.hymns.length;i++){
 var r=raw.hymns[i];
 var isHl=r.h===1||r.h===true;
+var numStr=r.n!=null?String(r.n):'';
 var key=(isHl?'hl-':'pr-')+ r.n;
 var catNames=[];
 var rCats=r.c||[];
@@ -4875,7 +6205,7 @@ if(stanzas[si]&&stanzas[si][1])lyricParts.push(stanzas[si][1]);
 var item={
 key:key,
 n:r.n,
-slug:r.sl||(r.n!=null?String(r.n):''),
+slug:r.sl||numStr,
 h:isHl?1:0,
 t:r.t||'',
 catNames:catNames,
@@ -4886,14 +6216,11 @@ tc:r.tc||'',
 mc:r.mc||'',
 au:r.au||'',
 cp:r.cp||'',
+_numStr:numStr,
 _titleNorm:stripAccentsLower(r.t||''),
-_searchNorm:stripAccentsLower([
-r.n!=null?String(r.n):'',
-r.t||'',
-catNames.join(' '),
-r.sr||'',
-lyricParts.join(' ')
-].join(' '))
+_searchNorm:fastFoldHaystack(
+numStr + ' ' +(r.t||'')+ ' ' + catNames.join(' ')+ ' ' +(r.sr||'')+ ' ' + lyricParts.join(' ')
+)
 };
 list.push(item);
 byKey[key]=item;
@@ -4902,7 +6229,7 @@ if(isHl&&r.n!=null)byHlNum[r.n]=item;
 var categories=cats.slice().sort(function(a,b){
 return a.localeCompare(b,'es');
 });
-return{
+var lib={
 cats:cats,
 hod:hod,
 categories:categories,
@@ -4910,10 +6237,16 @@ list:list,
 byKey:byKey,
 byHlNum:byHlNum
 };
+if(_expandHymnWM)_expandHymnWM.set(raw,lib);
+return lib;
 }
+var _refSlicesCache=new BoundedCache(256);
 function extractRefSlices(rawRef){
 if(!rawRef)return[];
-var altParts=String(rawRef).split(/\s+o\s+/i);
+var k=String(rawRef);
+var cached=_refSlicesCache.get(k);
+if(cached!==undefined)return cached;
+var altParts=k.split(/\s+o\s+/i);
 var out=[];
 for(var i=0;i<altParts.length;i++){
 var queries=normalizeRefForApi(altParts[i]);
@@ -4924,6 +6257,7 @@ for(var si=0;si<slices.length;si++)out.push(slices[si]);
 }
 }
 }
+_refSlicesCache.set(k,out);
 return out;
 }
 function hymnRefOverlap(slice,hRef){
@@ -4976,6 +6310,51 @@ cats['Palabra de Dios']=true;
 }
 return cats;
 }
+var _hymnSuggIdxWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+function getHymnSuggestIndex(hymnLib){
+if(_hymnSuggIdxWM){
+var cached=_hymnSuggIdxWM.get(hymnLib);
+if(cached)return cached;
+}
+var byRef=new Map();
+var byCat=Object.create(null);
+var list=hymnLib.list;
+var len=list.length;
+for(var i=0;i<len;i++){
+var h=list[i];
+if(h.h!==1)continue;
+var hRefs=h.r||[];
+for(var ri=0;ri<hRefs.length;ri++){
+var hr=hRefs[ri];
+if(!hr)continue;
+var rk=hr[0]*1000 + hr[1];
+var rArr=byRef.get(rk);
+if(!rArr){rArr=[];byRef.set(rk,rArr);}
+if(rArr[rArr.length - 1]!==i)rArr.push(i);
+}
+var cn=h.catNames;
+for(var ci=0;ci<cn.length;ci++){
+var cname=cn[ci];
+if(!byCat[cname])byCat[cname]=[];
+byCat[cname].push(i);
+}
+}
+var byHlIdx=Object.create(null);
+for(var bi=0;bi<len;bi++){
+var bh=list[bi];
+if(bh.h===1&&bh.n!=null)byHlIdx[bh.n]=bi;
+}
+var idx={
+byRef:byRef,
+byCat:byCat,
+byHlIdx:byHlIdx,
+marks:new Int32Array(len),
+markGen:0,
+cands:[]
+};
+if(_hymnSuggIdxWM)_hymnSuggIdxWM.set(hymnLib,idx);
+return idx;
+}
 function suggestDailyHymns(hymnLib,ctx){
 if(!hymnLib||!hymnLib.list||!hymnLib.list.length)return[];
 ctx=ctx||{};
@@ -5008,13 +6387,68 @@ if(exactItem&&exactItem.readings&&exactItem.readings.g){
 specs.push({lbl:'Evangelio',raw:exactItem.readings.g,slices:extractRefSlices(exactItem.readings.g),wV:40,wC:18});
 }
 var seasonCats=inferDailyHymnCategories(seasonId,exactItem||activeSun);
-var hodAlts={};
-if(hodEntry&&hodEntry.a){
+var hodAlts=null;
+if(hodEntry&&hodEntry.a&&hodEntry.a.length){
+hodAlts=Object.create(null);
 for(var ai=0;ai<hodEntry.a.length;ai++)hodAlts[hodEntry.a[ai]]=true;
 }
+var list=hymnLib.list;
+var sIdx=getHymnSuggestIndex(hymnLib);
+if(sIdx.marks.length!==list.length){
+sIdx.marks=new Int32Array(list.length);
+sIdx.markGen=0;
+}
+var gen=++sIdx.markGen;
+if(gen>=2147483640){
+sIdx.marks.fill(0);
+gen=sIdx.markGen=1;
+}
+var marks=sIdx.marks;
+var cands=sIdx.cands;
+cands.length=0;
+function pushCand(idxVal){
+if(idxVal!==undefined&&marks[idxVal]!==gen){
+marks[idxVal]=gen;
+cands.push(idxVal);
+}
+}
+if(hodEntry){
+if(hodEntry.p!=null)pushCand(sIdx.byHlIdx[hodEntry.p]);
+if(hodEntry.a){
+for(var hai=0;hai<hodEntry.a.length;hai++)pushCand(sIdx.byHlIdx[hodEntry.a[hai]]);
+}
+}
+for(var sp0=0;sp0<specs.length;sp0++){
+var sl0=specs[sp0].slices;
+for(var d0=0;d0<sl0.length;d0++){
+var rList=sIdx.byRef.get(sl0[d0].bookId*1000 + sl0[d0].chapter);
+if(rList){
+for(var rl=0;rl<rList.length;rl++)pushCand(rList[rl]);
+}
+}
+}
+var scKeys=Object.keys(seasonCats);
+for(var sk=0;sk<scKeys.length;sk++){
+var cList=sIdx.byCat[scKeys[sk]];
+if(cList){
+for(var cl=0;cl<cList.length;cl++)pushCand(cList[cl]);
+}
+}
+if(seasonCats['Reforma']||seasonCats['Fe y Confianza'])pushCand(sIdx.byHlIdx[546]);
+if(officeId==='morning'&&sIdx.byCat['Ma\u00f1ana']){
+var mList=sIdx.byCat['Ma\u00f1ana'];
+for(var ml=0;ml<mList.length;ml++)pushCand(mList[ml]);
+}else if((officeId==='evening'||officeId==='night')&&sIdx.byCat['Noche']){
+var nList=sIdx.byCat['Noche'];
+for(var nl=0;nl<nList.length;nl++)pushCand(nList[nl]);
+}
 var results=[];
-for(var i=0;i<hymnLib.list.length;i++){
-var h=hymnLib.list[i];
+var specsLen=specs.length;
+var hasRefOrTrust=Boolean(seasonCats['Reforma']||seasonCats['Fe y Confianza']);
+var isMorning=officeId==='morning';
+var isEveOrNight=officeId==='evening'||officeId==='night';
+for(var ci0=0;ci0<cands.length;ci0++){
+var h=list[cands[ci0]];
 if(h.h!==1)continue;
 var score=0;
 var reasons=[];
@@ -5026,7 +6460,7 @@ reasons.push({kind:'hod',text:hodEntry.tr?'\u2605 Himno del D\u00eda':'\u2605 Pr
 score +=140;
 reasons.push({kind:'hod',text:'\u2605 Himno de la semana'});
 }
-}else if(hodEntry&&hodAlts[h.n]){
+}else if(hodAlts&&hodAlts[h.n]){
 if(isExactDay){
 score +=95;
 reasons.push({kind:'hod',text:'\u2605 Alterno del D\u00eda'});
@@ -5035,14 +6469,18 @@ score +=60;
 reasons.push({kind:'hod',text:'\u2605 Alterno de la semana'});
 }
 }
-var hRefs=h.r||[];
+var hRefs=h.r;
+var hRefsLen=hRefs?hRefs.length:0;
 var slotMatches=0;
-for(var si=0;si<specs.length;si++){
+if(hRefsLen>0){
+for(var si=0;si<specsLen;si++){
 var sp=specs[si];
+var spSlices=sp.slices;
 var hitKind=null;
-for(var dIdx=0;dIdx<sp.slices.length;dIdx++){
-for(var hIdx=0;hIdx<hRefs.length;hIdx++){
-var ov=hymnRefOverlap(sp.slices[dIdx],hRefs[hIdx]);
+for(var dIdx=0;dIdx<spSlices.length;dIdx++){
+var slCur=spSlices[dIdx];
+for(var hIdx=0;hIdx<hRefsLen;hIdx++){
+var ov=hymnRefOverlap(slCur,hRefs[hIdx]);
 if(ov==='verse'){hitKind='verse';break;}
 if(ov==='chapter'&&!hitKind)hitKind='chapter';
 }
@@ -5059,21 +6497,23 @@ reasons.push({kind:'scripture',text:sp.lbl + ' (cap.)'});
 }
 }
 if(slotMatches>=2)score +=10*(slotMatches - 1);
-var matchedCat='';
-for(var ci=0;ci<h.catNames.length;ci++){
-if(seasonCats[h.catNames[ci]]){matchedCat=h.catNames[ci];break;}
 }
-if(!matchedCat&&h.n===546&&(seasonCats['Reforma']||seasonCats['Fe y Confianza'])){
+var matchedCat='';
+var hCats=h.catNames;
+for(var ci=0;ci<hCats.length;ci++){
+if(seasonCats[hCats[ci]]){matchedCat=hCats[ci];break;}
+}
+if(!matchedCat&&h.n===546&&hasRefOrTrust){
 matchedCat=seasonCats['Reforma']?'Reforma':'Fe y Confianza';
 }
 if(matchedCat){
 score +=22;
 reasons.push({kind:'season',text:matchedCat});
 }
-if(officeId==='morning'&&h.catNames.indexOf('Ma\u00f1ana')!==-1){
+if(isMorning&&hCats.indexOf('Ma\u00f1ana')!==-1){
 score +=12;
 if(!matchedCat)reasons.push({kind:'season',text:'Ma\u00f1ana'});
-}else if((officeId==='evening'||officeId==='night')&&h.catNames.indexOf('Noche')!==-1){
+}else if(isEveOrNight&&hCats.indexOf('Noche')!==-1){
 score +=12;
 if(!matchedCat)reasons.push({kind:'season',text:'Noche'});
 }
@@ -5087,6 +6527,61 @@ return(a.hymn.n||9999)-(b.hymn.n||9999);
 });
 return results;
 }
+function getSuggByKeyMap(sugg){
+if(!sugg||!sugg.length)return Object.create(null);
+if(_suggByKeyWM){
+var cached=_suggByKeyWM.get(sugg);
+if(cached)return cached;
+}
+var map=Object.create(null);
+for(var si=0;si<sugg.length;si++){
+var e=sugg[si];
+if(e&&e.hymn)map[e.hymn.key]=e;
+}
+if(_suggByKeyWM)_suggByKeyWM.set(sugg,map);
+return map;
+}
+function getHymnCatPool(hymnLib,cat){
+if(!cat)return hymnLib.list;
+var catMap=null;
+if(_hymnCatListWM){
+catMap=_hymnCatListWM.get(hymnLib);
+if(!catMap){
+catMap=Object.create(null);
+for(var i=0;i<hymnLib.list.length;i++){
+var h=hymnLib.list[i];
+var cn=h.catNames;
+for(var c=0;c<cn.length;c++){
+var name=cn[c];
+if(!catMap[name])catMap[name]=[];
+catMap[name].push(h);
+}
+}
+_hymnCatListWM.set(hymnLib,catMap);
+}
+return catMap[cat]||[];
+}
+var out=[];
+for(var j=0;j<hymnLib.list.length;j++){
+if(hymnLib.list[j].catNames.indexOf(cat)!==-1)out.push(hymnLib.list[j]);
+}
+return out;
+}
+var _hymnSearchQueryWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+function getHymnQueryCache(hymnLib,sugg){
+if(!_hymnSearchQueryWM)return null;
+var inner=_hymnSearchQueryWM.get(hymnLib);
+if(!inner){
+inner=new WeakMap();
+_hymnSearchQueryWM.set(hymnLib,inner);
+}
+var qc=inner.get(sugg);
+if(!qc){
+qc=new BoundedCache(64);
+inner.set(sugg,qc);
+}
+return qc;
+}
 function searchHymns(hymnLib,query,category,suggestedList,tabMode){
 if(!hymnLib||!hymnLib.list)return[];
 var sugg=Array.isArray(suggestedList)?suggestedList:[];
@@ -5096,60 +6591,75 @@ var mode=tabMode||'suggested';
 if(!qRaw&&!cat&&mode==='suggested'){
 return sugg.slice(0,40);
 }
-var suggByKey={};
-for(var si=0;si<sugg.length;si++){
-suggByKey[sugg[si].hymn.key]=sugg[si];
-}
-var qStripped=stripAccentsLower(qRaw).replace(/^(?:#|hl\s*|no\.?\s*)/i,'').trim();
 var qNorm=stripAccentsLower(qRaw);
-var tokens=qNorm?qNorm.split(/\s+/).filter(Boolean):[];
-var qDigits=/^\d+$/.test(qStripped)?qStripped:'';
+var qc=getHymnQueryCache(hymnLib,sugg);
+var qCacheKey=cat + '\u0000' + mode + '\u0000' + qNorm;
+if(qc){
+var cached=qc.get(qCacheKey);
+if(cached!==undefined)return cached.slice();
+}
+var suggByKey=getSuggByKeyMap(sugg);
+var qStripped=qNorm?qNorm.replace(/^(?:#|hl\s*|no\.?\s*)/i,'').trim():'';
+var tokens=[];
+if(qNorm){
+var rawToks=qNorm.split(' ');
+for(var rt=0;rt<rawToks.length;rt++){
+if(rawToks[rt])tokens.push(rawToks[rt]);
+}
+}
+var tLen=tokens.length;
+var qDigits=(qStripped&&/^\d+$/.test(qStripped))?qStripped:'';
 var qNum=qDigits?Number(qDigits):null;
+var checkFirstDigits=(tLen>0&&qDigits&&tokens[0]===qNorm);
+var pool=getHymnCatPool(hymnLib,cat);
 var entries=[];
-for(var i=0;i<hymnLib.list.length;i++){
-var h=hymnLib.list[i];
-if(cat&&h.catNames.indexOf(cat)===-1)continue;
-if(tokens.length){
+for(var i=0;i<pool.length;i++){
+var h=pool[i];
+var numStr=h._numStr!==undefined?h._numStr:String(h.n||'');
+if(tLen){
 var allMatch=true;
-for(var ti=0;ti<tokens.length;ti++){
+var hay=h._searchNorm;
+for(var ti=0;ti<tLen;ti++){
 var tk=tokens[ti];
-var tokDigits=(ti===0&&qDigits&&tk===qNorm)?qDigits:'';
-if(tokDigits){
-if(String(h.n||'').indexOf(tokDigits)===-1&&h._searchNorm.indexOf(tk)===-1){
+if(ti===0&&checkFirstDigits){
+if(numStr.indexOf(qDigits)===-1&&hay.indexOf(tk)===-1){
 allMatch=false;break;
 }
-}else if(h._searchNorm.indexOf(tk)===-1){
+}else if(hay.indexOf(tk)===-1){
 allMatch=false;break;
 }
 }
 if(!allMatch)continue;
 }
 var sEntry=suggByKey[h.key];
+var rank=0;
+if(qNorm){
+if(qNum!==null){
+if(h.n===qNum)rank=4;
+else if(numStr.indexOf(qDigits)===0)rank=2;
+}
+if(h._titleNorm.indexOf(qNorm)!==-1)rank|=1;
+}
 entries.push({
 hymn:h,
 score:sEntry?sEntry.score:0,
-reasons:sEntry?sEntry.reasons:[]
+reasons:sEntry?sEntry.reasons:[],
+_rank:rank
 });
 }
 if(qNorm){
 entries.sort(function(a,b){
-if(qNum!=null){
-var aExact=a.hymn.n===qNum?1:0;
-var bExact=b.hymn.n===qNum?1:0;
-if(aExact!==bExact)return bExact - aExact;
-var aPref=String(a.hymn.n||'').indexOf(qDigits)===0?1:0;
-var bPref=String(b.hymn.n||'').indexOf(qDigits)===0?1:0;
-if(aPref!==bPref)return bPref - aPref;
-}
-var aTitleHit=a.hymn._titleNorm.indexOf(qNorm)!==-1?1:0;
-var bTitleHit=b.hymn._titleNorm.indexOf(qNorm)!==-1?1:0;
-if(aTitleHit!==bTitleHit)return bTitleHit - aTitleHit;
+var ar=a._rank;
+var br=b._rank;
+if(ar!==br)return br - ar;
 if(a.score!==b.score)return b.score - a.score;
 if(a.hymn.h!==b.hymn.h)return b.hymn.h - a.hymn.h;
 return(a.hymn.n||9999)-(b.hymn.n||9999);
 });
+for(var ei=0;ei<entries.length;ei++)delete entries[ei]._rank;
 }
-return entries;
+if(qc)qc.set(qCacheKey,entries);
+return entries.slice();
 }
 function getCatechismDayIndex(dateObj){
 var d=dateObj||new Date();
@@ -5164,10 +6674,17 @@ var utcJan1=Date.UTC(d.getFullYear(),0,1);
 var doy=Math.floor((utcCur - utcJan1)/ 86400000)+ 1;
 return Math.max(1,Math.min(365,doy));
 }
+var _expandPrayerWM=typeof WeakMap!=='undefined'?new WeakMap():null;
+var _prayerIdxWM=typeof WeakMap!=='undefined'?new WeakMap():null;
 function expandPrayerLibrary(raw){
 if(!raw||!Array.isArray(raw.items))return null;
+if(_expandPrayerWM){
+var cached=_expandPrayerWM.get(raw);
+if(cached)return cached;
+}
 var cats=Array.isArray(raw.cats)?raw.cats:[];
-var catNorms=cats.map(function(c){return stripAccentsLower(c);});
+var catNorms=new Array(cats.length);
+for(var ci=0;ci<cats.length;ci++)catNorms[ci]=stripAccentsLower(cats[ci]);
 var items=[];
 var byId={};
 for(var i=0;i<raw.items.length;i++){
@@ -5186,52 +6703,100 @@ _searchNorm:null
 items.push(item);
 byId[item.id]=item;
 }
-return{cats:cats,items:items,byId:byId};
+var lib={cats:cats,items:items,byId:byId};
+if(_expandPrayerWM)_expandPrayerWM.set(raw,lib);
+return lib;
 }
 function ensurePrayerSearchNorm(p){
 if(p._searchNorm===null){
 p._titleNorm=stripAccentsLower(p.title||'');
-p._searchNorm=stripAccentsLower((p.title||'')+ ' ' +(p.category||'')+ ' ' +(p.source||'')+ ' ' +(p.text||''));
+p._searchNorm=fastFoldHaystack((p.title||'')+ ' ' +(p.category||'')+ ' ' +(p.source||'')+ ' ' +(p.text||''));
 }
+}
+function getPrayerSearchIndex(prayerLib){
+if(_prayerIdxWM){
+var cached=_prayerIdxWM.get(prayerLib);
+if(cached&&cached.len===prayerLib.items.length)return cached;
+}
+var items=prayerLib.items;
+var len=items.length;
+var titleNorms=new Array(len);
+var searchNorms=new Array(len);
+var catNorms=new Array(len);
+var catMap=Object.create(null);
+var exactCats=Object.create(null);
+if(prayerLib.cats){
+for(var ci=0;ci<prayerLib.cats.length;ci++){
+exactCats[stripAccentsLower(prayerLib.cats[ci])]=true;
+}
+}
+for(var i=0;i<len;i++){
+var p=items[i];
+ensurePrayerSearchNorm(p);
+titleNorms[i]=p._titleNorm;
+searchNorms[i]=p._searchNorm;
+var cn=p._catNorm||'';
+catNorms[i]=cn;
+if(cn){
+if(!catMap[cn])catMap[cn]=[];
+catMap[cn].push(i);
+}
+}
+var idx={
+len:len,
+items:items,
+titleNorms:titleNorms,
+searchNorms:searchNorms,
+catNorms:catNorms,
+catMap:catMap,
+exactCats:exactCats,
+queryCache:new BoundedCache(64)
+};
+if(_prayerIdxWM)_prayerIdxWM.set(prayerLib,idx);
+return idx;
 }
 function searchPrayers(prayerLib,query,category){
 if(!prayerLib||!prayerLib.items)return[];
 var qNorm=stripAccentsLower(query||'');
-var tokens=qNorm?qNorm.split(/\s+/).filter(Boolean):[];
 var catFilter=stripAccentsLower(category||'');
-var hasExactCat=false;
-if(catFilter&&prayerLib.cats){
-for(var ci=0;ci<prayerLib.cats.length;ci++){
-if(stripAccentsLower(prayerLib.cats[ci])===catFilter){hasExactCat=true;break;}
+var idx=getPrayerSearchIndex(prayerLib);
+var qKey=catFilter + '\u0000' + qNorm;
+var cachedRes=idx.queryCache.get(qKey);
+if(cachedRes!==undefined)return cachedRes.slice();
+var tokens=[];
+if(qNorm){
+var rawToks=qNorm.split(' ');
+for(var rt=0;rt<rawToks.length;rt++){
+if(rawToks[rt])tokens.push(rawToks[rt]);
 }
 }
-var out=[];
-for(var i=0;i<prayerLib.items.length;i++){
-var p=prayerLib.items[i];
-if(catFilter){
-if(hasExactCat?p._catNorm!==catFilter:p._catNorm.indexOf(catFilter)===-1)continue;
-}
-if(tokens.length){
-ensurePrayerSearchNorm(p);
+var tLen=tokens.length;
+var items=idx.items;
+var titleNorms=idx.titleNorms;
+var searchNorms=idx.searchNorms;
+var catNorms=idx.catNorms;
+var hasExactCat=Boolean(catFilter&&idx.exactCats[catFilter]);
+var candidateIdxs=hasExactCat?(idx.catMap[catFilter]||[]):null;
+var count=candidateIdxs?candidateIdxs.length:items.length;
+var titleHits=[];
+var otherHits=[];
+for(var k=0;k<count;k++){
+var i=candidateIdxs?candidateIdxs[k]:k;
+if(catFilter&&!hasExactCat&&catNorms[i].indexOf(catFilter)===-1)continue;
+if(tLen){
+var hay=searchNorms[i];
 var ok=true;
-for(var ti=0;ti<tokens.length;ti++){
-if(p._searchNorm.indexOf(tokens[ti])===-1){ok=false;break;}
+for(var ti=0;ti<tLen;ti++){
+if(hay.indexOf(tokens[ti])===-1){ok=false;break;}
 }
 if(!ok)continue;
 }
-out.push(p);
+if(qNorm&&titleNorms[i].indexOf(qNorm)!==-1)titleHits.push(items[i]);
+else otherHits.push(items[i]);
 }
-if(qNorm){
-out.sort(function(a,b){
-ensurePrayerSearchNorm(a);
-ensurePrayerSearchNorm(b);
-var aTitle=a._titleNorm.indexOf(qNorm)!==-1?1:0;
-var bTitle=b._titleNorm.indexOf(qNorm)!==-1?1:0;
-if(aTitle!==bTitle)return bTitle - aTitle;
-return 0;
-});
-}
-return out;
+var result=titleHits.length?titleHits.concat(otherHits):otherHits;
+idx.queryCache.set(qKey,result);
+return result.slice();
 }
 var bollsChapterCache={};
 async function fetchBollsChapter(apiId,bookId,chapter){
@@ -5364,9 +6929,17 @@ return candidate;
 }catch(_){}
 return null;
 }
+var pollTimer=null;
+function clearPoll(){
+if(pollTimer!==null){
+clearInterval(pollTimer);
+pollTimer=null;
+}
+}
 function finishResolve(tk){
 if(settled)return;
 settled=true;
+clearPoll();
 verovioState.tk=tk;
 resolve(tk);
 }
@@ -5374,6 +6947,7 @@ var createdScript=null;
 function finishReject(err){
 if(settled)return;
 settled=true;
+clearPoll();
 verovioState.promise=null;
 if(createdScript&&createdScript.parentNode){
 try{createdScript.parentNode.removeChild(createdScript);}catch(_){}
@@ -5399,16 +6973,17 @@ else finishReject(new Error('Verovio WASM no respondi\u00f3'));
 };
 }
 var attempts=0;
-var pollTimer=setInterval(function(){
-if(settled){clearInterval(pollTimer);return;}
+clearPoll();
+pollTimer=setInterval(function(){
+if(settled){clearPoll();return;}
 var tkPoll=tryReadyToolkit();
 if(tkPoll){
-clearInterval(pollTimer);
+clearPoll();
 finishResolve(tkPoll);
 return;
 }
 if(++attempts>160){
-clearInterval(pollTimer);
+clearPoll();
 finishReject(new Error('Tiempo de espera agotado al iniciar Verovio'));
 }
 },75);
@@ -5728,6 +7303,7 @@ localStorage.setItem(PREF_KEY,JSON.stringify(prefs));
 async function initApp(root){
 if(!root||root.getAttribute('data-od-init')==='1')return;
 root.setAttribute('data-od-init','1');
+var alreadyBound=root.getAttribute('data-od-bound')==='1';
 var baseUrl=(root.getAttribute('data-base-url')||'').replace(/\/+$/,'');
 var cantataUrl=(root.getAttribute('data-cantata-url')||(typeof window!=='undefined'&&window.__LSB_LINKS__&&window.__LSB_LINKS__.cantata)||'').trim();
 var calendarioUrl=(root.getAttribute('data-calendario-url')||(typeof window!=='undefined'&&window.__LSB_LINKS__&&window.__LSB_LINKS__.calendario)||'').trim();
@@ -5824,7 +7400,9 @@ pickerQuery:'',
 pickerView:saved.pickerView==='list'?'list':'grid',
 favoritePsalms:Array.isArray(saved.favoritePsalms)?saved.favoritePsalms:[],
 calendar:null,
+calendarExtrasLoaded:false,
 churchYear:null,
+churchYearDetailsLoaded:false,
 hodMap:null,
 hymnMeta:{},
 hymnsIndex:[],
@@ -6127,6 +7705,73 @@ s.release().catch(function(){});
 }
 }catch(_){}
 }
+var domIdSeq=0;
+function nextDomId(prefix){
+domIdSeq +=1;
+return prefix + domIdSeq;
+}
+var renderKeys={
+liturgyTop:null,
+liturgyBottom:null,
+settingsDrawer:null,
+dailySummary:null,
+commemSection:null,
+psalmCollapsed:null,
+hymnCollapsed:null,
+devotional:null,
+cyCollapsed:null,
+cyWheelStatic:null,
+cySelectedUid:undefined
+};
+var searchTimers={
+picker:null,
+hymn:null,
+prayer:null
+};
+function scheduleDebouncedSearch(slot,fn,delayMs){
+if(searchTimers[slot])clearTimeout(searchTimers[slot]);
+searchTimers[slot]=setTimeout(function(){
+searchTimers[slot]=null;
+fn();
+},delayMs||45);
+}
+function clearDebouncedSearch(slot){
+if(searchTimers[slot]){
+clearTimeout(searchTimers[slot]);
+searchTimers[slot]=null;
+}
+}
+function mergeObj(baseObj,extraObj){
+var out={};
+var k;
+if(baseObj&&typeof baseObj==='object'){
+for(k in baseObj){
+if(Object.prototype.hasOwnProperty.call(baseObj,k))out[k]=baseObj[k];
+}
+}
+if(extraObj&&typeof extraObj==='object'){
+for(k in extraObj){
+if(Object.prototype.hasOwnProperty.call(extraObj,k))out[k]=extraObj[k];
+}
+}
+return out;
+}
+function syncCalendarDerivedFields(){
+if(!state.calendar)return;
+if(state.calendar.psalmsIndex)state.psalterIndex=state.calendar.psalmsIndex;
+if(state.calendar.hod)state.hodMap=state.calendar.hod;
+if(state.calendar.hymnMeta)state.hymnMeta=state.calendar.hymnMeta;
+if(Array.isArray(state.calendar.hymnsIndex))state.hymnsIndex=state.calendar.hymnsIndex;
+if(state.calendar.officeHymns)state.officeHymns=state.calendar.officeHymns;
+state.calendarExtrasLoaded=Boolean(
+state.calendar.psalmsIndex&&state.calendar.hymnMeta&&Array.isArray(state.calendar.hymnsIndex)
+);
+}
+function syncChurchYearFlags(){
+state.churchYearDetailsLoaded=Boolean(
+state.churchYear&&(state.churchYear.bios||state.churchYear.art||state.churchYear.summaries)
+);
+}
 async function loadCoreData(){
 var inline=window.__OD_INLINE_DATA__;
 if(inline){
@@ -6139,8 +7784,12 @@ if(coreRes[1])state.churchYear=coreRes[1];
 }else{
 var prefix=baseUrl?baseUrl + '/':'';
 var responses=await Promise.all([
-fetchJsonWithTimeout(prefix + 'data/daily-calendar.json',12000,1),
-fetchJsonWithTimeout(prefix + 'data/church-year-lectionary.json',12000,1).catch(function(){return null;})
+fetchJsonWithTimeout(prefix + 'data/daily-calendar-core.json',12000,0).catch(function(){
+return fetchJsonWithTimeout(prefix + 'data/daily-calendar.json',12000,1);
+}),
+fetchJsonWithTimeout(prefix + 'data/church-year-core.json',12000,0).catch(function(){
+return fetchJsonWithTimeout(prefix + 'data/church-year-lectionary.json',12000,1).catch(function(){return null;});
+})
 ]);
 state.calendar=responses[0];
 state.churchYear=responses[1];
@@ -6151,13 +7800,72 @@ throw new Error('Este navegador iOS/Safari no soporta descompresi\u00f3n integra
 }
 throw new Error('No se pudieron cargar los datos del calendario diario. Verifica tu conexi\u00f3n.');
 }
-if(state.calendar){
-if(state.calendar.psalmsIndex)state.psalterIndex=state.calendar.psalmsIndex;
-if(state.calendar.hod)state.hodMap=state.calendar.hod;
-if(state.calendar.hymnMeta)state.hymnMeta=state.calendar.hymnMeta;
-if(Array.isArray(state.calendar.hymnsIndex))state.hymnsIndex=state.calendar.hymnsIndex;
-if(state.calendar.officeHymns)state.officeHymns=state.calendar.officeHymns;
+syncCalendarDerivedFields();
+syncChurchYearFlags();
 }
+var _calendarExtrasLoadP=null;
+function ensureCalendarExtrasLoaded(){
+if(!state.calendar)return Promise.resolve(null);
+if(state.calendarExtrasLoaded||window.__OD_INLINE_DATA__){
+return Promise.resolve(state.calendar);
+}
+if(_calendarExtrasLoadP)return _calendarExtrasLoadP;
+var prefix=baseUrl?baseUrl + '/':'';
+_calendarExtrasLoadP=fetchJsonWithTimeout(prefix + 'data/daily-calendar-extras.json',12000,0)
+.catch(function(){
+return fetchJsonWithTimeout(prefix + 'data/daily-calendar.json',12000,1);
+})
+.then(function(extras){
+if(!extras||typeof extras!=='object'){
+_calendarExtrasLoadP=null;
+return state.calendar;
+}
+var merged=mergeObj(state.calendar,{
+psalmsIndex:extras.psalmsIndex||state.calendar.psalmsIndex,
+hymnMeta:extras.hymnMeta||state.calendar.hymnMeta,
+hymnsIndex:Array.isArray(extras.hymnsIndex)?extras.hymnsIndex:state.calendar.hymnsIndex
+});
+state.calendar=merged;
+syncCalendarDerivedFields();
+return state.calendar;
+})
+.catch(function(){
+_calendarExtrasLoadP=null;
+return state.calendar;
+});
+return _calendarExtrasLoadP;
+}
+var _cyDetailsLoadP=null;
+function ensureChurchYearDetailsLoaded(){
+if(!state.churchYear)return Promise.resolve(null);
+if(state.churchYearDetailsLoaded||window.__OD_INLINE_DATA__){
+return Promise.resolve(state.churchYear);
+}
+if(_cyDetailsLoadP)return _cyDetailsLoadP;
+var prefix=baseUrl?baseUrl + '/':'';
+_cyDetailsLoadP=fetchJsonWithTimeout(prefix + 'data/church-year-details.json',12000,0)
+.catch(function(){
+return fetchJsonWithTimeout(prefix + 'data/church-year-lectionary.json',12000,1);
+})
+.then(function(details){
+if(!details||typeof details!=='object'){
+_cyDetailsLoadP=null;
+return state.churchYear;
+}
+var merged=mergeObj(state.churchYear,{
+bios:details.bios||state.churchYear.bios,
+art:details.art||state.churchYear.art,
+summaries:details.summaries||state.churchYear.summaries
+});
+state.churchYear=merged;
+syncChurchYearFlags();
+return state.churchYear;
+})
+.catch(function(){
+_cyDetailsLoadP=null;
+return state.churchYear;
+});
+return _cyDetailsLoadP;
 }
 var _psalterLoadP=null;
 function ensurePsalterAndMusicLoaded(){
@@ -6333,6 +8041,25 @@ if(state.savedPrayerIds.length>0){
 ensurePrayersLoaded().then(function(){renderPersonalPrayersSection();});
 }
 idleFn(function(){
+if(!state.calendarExtrasLoaded){
+ensureCalendarExtrasLoaded().then(function(){
+if(!state.calendar)return;
+var lect=resolveDailyLectionary(state.date,state.calendar);
+var psInfo=resolveDailyPsalms(state.date,state.office,state.calendar);
+computeDailyHymns(lect,psInfo);
+renderDailySummary(lect,psInfo);
+if(!state.hymnOpen)renderHymnSection();
+if(!state.psalmOpen)renderPsalmSection(psInfo);
+else if(state.pickerOpen)renderPsalmPicker();
+});
+}
+if(!state.churchYearDetailsLoaded&&state.churchYear){
+ensureChurchYearDetailsLoaded().then(function(){
+renderCommemorationSection();
+renderPersonalPrayersSection();
+if(state.churchYearOpen)renderChurchYear(true);
+});
+}
 ensureDevotionalDataLoaded(isEnglishTranslation(state.translation)).then(function(){
 renderDevotionalReadings();
 });
@@ -7677,8 +9404,15 @@ var anchorAudio=chantState.antAnchorAudioTime||nowSec;
 var anchorBeat=chantState.antAnchorBeat||0;
 var lookaheadSec=0.080;
 var schedHorizonBeat=anchorBeat +((nowSec + lookaheadSec)- anchorAudio)*beatsPerSec;
-var antHost=chantState.antScoreDomId?document.getElementById(chantState.antScoreDomId):null;
-var antHarms=antHost?antHost.querySelectorAll('svg g.harm'):[];
+var antHarms=[];
+if(chantState.antScoreDomId){
+if(chantState._antCachedDomId!==chantState.antScoreDomId||!chantState._antCachedHarms){
+var antHost=document.getElementById(chantState.antScoreDomId);
+chantState._antCachedDomId=chantState.antScoreDomId;
+chantState._antCachedHarms=antHost?antHost.querySelectorAll('svg g.harm'):[];
+}
+antHarms=chantState._antCachedHarms;
+}
 if(state.chantChords&&Array.isArray(parsed.harmonies)){
 while(chantState.antNextHarmPtr<parsed.harmonies.length){
 var hIdx=chantState.antNextHarmPtr;
@@ -8034,8 +9768,15 @@ player.stopScore();
 chantState.phase='idle';
 updateHalfLineVisuals();
 clearScoreHighlights(chantState.antScoreDomId);
-var antHost=chantState.antScoreDomId?document.getElementById(chantState.antScoreDomId):null;
-var antHarms=antHost?antHost.querySelectorAll('svg g.harm'):[];
+var antHarms=[];
+if(chantState.antScoreDomId){
+if(chantState._antCachedDomId!==chantState.antScoreDomId||!chantState._antCachedHarms){
+var antHost=document.getElementById(chantState.antScoreDomId);
+chantState._antCachedDomId=chantState.antScoreDomId;
+chantState._antCachedHarms=antHost?antHost.querySelectorAll('svg g.harm'):[];
+}
+antHarms=chantState._antCachedHarms;
+}
 var antFactor=state.chantTempo==='slow'?0.88:(state.chantTempo==='brisk'?1.12:1);
 syncAntiphonButtons(true);
 player.playScore(parsed,{
@@ -8104,6 +9845,7 @@ persistPrefs();
 }
 function closePsalmPicker(){
 if(!state.pickerOpen)return;
+clearDebouncedSearch('picker');
 state.pickerOpen=false;
 if(els.pickerLayer){
 els.pickerLayer.hidden=true;
@@ -8323,6 +10065,9 @@ if(!isPsalmOpen){
 var fastMode=(!state.forceFullChapter&&activeIndexMeta)?(state.selectedModeOverride||activeIndexMeta.m||null):null;
 var fastHeading=(isCustomPick&&activeIndexMeta)?activeIndexMeta.t:appointedDisplay;
 var fastBadge=fastMode?((MODE_LABELS[fastMode]||fastMode)+(state.selectedModeOverride?' \u00b7 personalizado':'')):('Texto ' + tr.short);
+var pFastKey=(isCustomPick?'1':'0')+ '|' + fastHeading + '|' + fastBadge;
+if(renderKeys.psalmCollapsed!==pFastKey){
+renderKeys.psalmCollapsed=pFastKey;
 els.psalmSection.innerHTML=
 '<button type="button" class="od-fold-btn od-psalm-toggle" data-od-act="toggle-psalm" aria-expanded="false">' +
 '<div class="od-fold-title-col">' +
@@ -8333,11 +10078,13 @@ els.psalmSection.innerHTML=
 '<span class="od-fold-pill">Cantar Salmo \u25be</span>' +
 '</button>' +
 '<div class="od-psalm-body"></div>';
+}
 chantState.steps=[];
 chantState.psalmInView=false;
 renderChantDock();
 return;
 }
+renderKeys.psalmCollapsed=null;
 var psalmDoc=resolvedSlug?await getPsalmDoc(resolvedSlug).catch(function(){return null;}):null;
 if(myPsalmToken!==psalmRenderToken||!state.psalmOpen)return;
 var useSalterio=Boolean(psalmDoc&&!state.forceFullChapter);
@@ -8441,6 +10188,8 @@ chantState.antKey=(useSalterio&&hasAntiphon)?resolvedSlug:null;
 chantState.antText=(useSalterio&&hasAntiphon)?psalmDoc.a:'';
 chantState.toneScoreDomId=null;
 chantState.antScoreDomId=null;
+chantState._antCachedDomId=null;
+chantState._antCachedHarms=null;
 if(useSalterio){
 function pushAntiphonStep(){
 var sIdx=chantState.steps.length;
@@ -8459,7 +10208,7 @@ var hasAntMusic=Boolean(useAnt&&((state.antiphonsXml&&state.antiphonsXml[resolve
 if(useAnt){
 var openAntStepIdx=pushAntiphonStep();
 if(state.showMusic){
-var antDomId='od-score-ant-' + Date.now();
+var antDomId=nextDomId('od-score-ant-');
 chantState.antScoreDomId=antDomId;
 scoreSlots.push({domId:antDomId,kind:'antiphon',key:resolvedSlug});
 bodyParts.push(
@@ -8487,7 +10236,7 @@ escapeHtml(psalmDoc.a)+
 }
 }
 if(state.showMusic&&activeMode){
-var toneDomId='od-score-tone-' + Date.now();
+var toneDomId=nextDomId('od-score-tone-');
 chantState.toneScoreDomId=toneDomId;
 scoreSlots.push({domId:toneDomId,kind:'tone',key:activeMode});
 bodyParts.push(
@@ -8593,7 +10342,7 @@ bodyParts.push(
 }
 }else{
 var apiTargetRef=isCustomPick&&psalmDoc?psalmDoc.t:appointedDisplay;
-var psalmBodyId='od-psalm-api-' + Date.now();
+var psalmBodyId=nextDomId('od-psalm-api-');
 bodyParts.push(
 '<div id="' + psalmBodyId + '" class="od-reading-body">' +
 '<div class="od-skeleton"><div class="od-skel-line w-95"></div><div class="od-skel-line w-85"></div><div class="od-skel-line w-65"></div></div>' +
@@ -8646,7 +10395,7 @@ var items=[
 var cardsHtml=['<h3 class="od-section-title">Lecturas</h3>'];
 var loadQueue=[];
 for(var i=0;i<items.length;i++){
-var domId='od-read-body-' + i + '-' + Date.now();
+var domId=nextDomId('od-read-body-' + i + '-');
 var isOpen=Boolean(state.readingsOpen[i]);
 if(isOpen)loadQueue.push({domId:domId,ref:items[i].ref});
 cardsHtml.push(
@@ -8893,9 +10642,19 @@ officeTabsHtml +
 '</div>' +
 '</div>';
 if(!state.churchYearOpen||!state.churchYear){
+var cyFastKey=[
+formatDateISO(state.date),state.office,state.settingsOpen?'1':'0',
+state.churchYear?'1':'0',banner.colorKey,banner.weekTitle,
+banner.seasonDisplay,banner.seasonFocus,banner.feastNote
+].join('|');
+if(renderKeys.cyCollapsed!==cyFastKey){
+renderKeys.cyCollapsed=cyFastKey;
+renderKeys.cyWheelStatic=null;
 els.churchYear.innerHTML=headerRowHtml + '<div class="od-cy-body"></div>';
+}
 return;
 }
+renderKeys.cyCollapsed=null;
 var sur=getSurroundingSundays(state.date,state.churchYear);
 var info=sur.churchYear;
 var tl=sur.timeline;
@@ -9175,8 +10934,40 @@ readerHtml=
 '</div>' +
 '</div>';
 }
+var wheelStaticKey=info.startYear + '|' + getAdventColorKey()+ '|' + targetIso + '|' +(targetIso===todayIso?'1':'0')+ '|' +(state.churchYearDetailsLoaded?'1':'0');
+var existingHeaderSlot=els.churchYear.querySelector('[data-od-cy="header-slot"]');
+var existingInspSlot=els.churchYear.querySelector('[data-od-cy="insp-slot"]');
+var existingSundaysSlot=els.churchYear.querySelector('[data-od-cy="sundays-slot"]');
+var existingReaderSlot=els.churchYear.querySelector('[data-od-cy="reader-slot"]');
+if(renderKeys.cyWheelStatic===wheelStaticKey&&existingHeaderSlot&&existingInspSlot&&existingSundaysSlot&&existingReaderSlot){
+if(renderKeys.cySelectedUid!==cyUi.selectedUid){
+if(renderKeys.cySelectedUid){
+var prevWedge=els.churchYear.querySelector('.od-wheel-wedge.is-selected');
+if(prevWedge)prevWedge.classList.remove('is-selected');
+}
+if(cyUi.selectedUid){
+var wedges=els.churchYear.querySelectorAll('.od-wheel-wedge[data-od-cy-uid]');
+for(var sw=0;sw<wedges.length;sw++){
+if(wedges[sw].getAttribute('data-od-cy-uid')===cyUi.selectedUid){
+wedges[sw].classList.add('is-selected');
+break;
+}
+}
+}
+renderKeys.cySelectedUid=cyUi.selectedUid;
+}
+existingHeaderSlot.innerHTML=headerRowHtml;
+existingInspSlot.innerHTML=inspHtml;
+existingSundaysSlot.innerHTML=sundayGridHtml;
+existingReaderSlot.innerHTML=readerHtml;
+applyWheelRotation(cyUi.wheelRotDeg);
+if(cyUi.activeReader)loadCyReaderPassage();
+return;
+}
+renderKeys.cyWheelStatic=wheelStaticKey;
+renderKeys.cySelectedUid=cyUi.selectedUid;
 els.churchYear.innerHTML=
-headerRowHtml +
+'<div data-od-cy="header-slot">' + headerRowHtml + '</div>' +
 '<div class="od-cy-body">' +
 '<div class="od-cy-toolbar">' +
 '<div class="od-cy-nav">' +
@@ -9195,9 +10986,9 @@ headerRowHtml +
 '</div>' +
 minimapHtml +
 wheelSvgHtml +
-inspHtml +
-sundayGridHtml +
-readerHtml +
+'<div data-od-cy="insp-slot">' + inspHtml + '</div>' +
+'<div data-od-cy="sundays-slot">' + sundayGridHtml + '</div>' +
+'<div data-od-cy="reader-slot">' + readerHtml + '</div>' +
 '</div>';
 applyWheelRotation(cyUi.wheelRotDeg);
 if(cyUi.activeReader)loadCyReaderPassage();
@@ -9229,6 +11020,7 @@ var hmRangePoll=null;
 function getHmAudio(){return typeof window!=='undefined'?window.__HM_AUDIO__:null;}
 function getHmCoach(){return typeof window!=='undefined'?window.__HM_COACH__:null;}
 var _hymnTitleByNum=null;
+var _hymnSearchIdx=null;
 function getHymnTitleByNum(num){
 var idx=state.hymnsIndex||(state.calendar&&state.calendar.hymnsIndex)||[];
 if(!_hymnTitleByNum||_hymnTitleByNum.__src!==idx){
@@ -9240,40 +11032,69 @@ _hymnTitleByNum=map;
 }
 return _hymnTitleByNum[String(num)]||'';
 }
-function searchAllHymns(query,limit){
+function getHymnSearchIndex(){
 var idx=state.hymnsIndex||(state.calendar&&state.calendar.hymnsIndex)||[];
+if(_hymnSearchIdx&&_hymnSearchIdx.src===idx&&_hymnSearchIdx.len===idx.length){
+return _hymnSearchIdx.rows;
+}
+var rows=new Array(idx.length);
+for(var i=0;i<idx.length;i++){
+var entry=idx[i];
+var n=Number(entry[0]);
+rows[i]={
+entry:entry,
+n:n,
+nStr:String(n),
+tNorm:stripAccentsLower(String(entry[1]||''))
+};
+}
+_hymnSearchIdx={src:idx,len:idx.length,rows:rows};
+return rows;
+}
+function searchAllHymns(query,limit){
+var rows=getHymnSearchIndex();
 var qRaw=String(query||'').trim();
-if(!qRaw||!idx.length)return[];
+if(!qRaw||!rows.length)return[];
 var qNorm=stripAccentsLower(qRaw);
 var qDigits=qNorm.replace(/^(?:#|hl\s*|no\.?\s*)/i,'').trim();
 var isNumQuery=/^\d+$/.test(qDigits);
 var qNum=isNumQuery?Number(qDigits):null;
-var tokens=qNorm.split(/\s+/).filter(Boolean);
+var tokens=[];
+if(!isNumQuery){
+var rawT=qNorm.split(' ');
+for(var rt=0;rt<rawT.length;rt++){
+if(rawT[rt])tokens.push(rawT[rt]);
+}
+}
+var tLen=tokens.length;
 var exact=[];
 var numPrefix=[];
 var titleHit=[];
-for(var i=0;i<idx.length;i++){
-var n=Number(idx[i][0]);
-var title=String(idx[i][1]||'');
+for(var i=0;i<rows.length;i++){
+var r=rows[i];
 if(isNumQuery){
-if(n===qNum)exact.push(idx[i]);
-else if(String(n).indexOf(qDigits)===0)numPrefix.push(idx[i]);
+if(r.n===qNum)exact.push(r.entry);
+else if(r.nStr.indexOf(qDigits)===0)numPrefix.push(r.entry);
 continue;
 }
-var tNorm=stripAccentsLower(title);
+var tNorm=r.tNorm;
 var allOk=true;
-for(var ti=0;ti<tokens.length;ti++){
+for(var ti=0;ti<tLen;ti++){
 if(tNorm.indexOf(tokens[ti])===-1){allOk=false;break;}
 }
-if(allOk)titleHit.push(idx[i]);
+if(allOk)titleHit.push({entry:r.entry,n:r.n,pos:tNorm.indexOf(qNorm)});
 }
+if(titleHit.length>1){
 titleHit.sort(function(a,b){
-var aIdx=stripAccentsLower(String(a[1])).indexOf(qNorm);
-var bIdx=stripAccentsLower(String(b[1])).indexOf(qNorm);
-if(aIdx!==bIdx)return(aIdx===-1?999:aIdx)-(bIdx===-1?999:bIdx);
-return Number(a[0])- Number(b[0]);
+var ap=a.pos===-1?999:a.pos;
+var bp=b.pos===-1?999:b.pos;
+if(ap!==bp)return ap - bp;
+return a.n - b.n;
 });
-return exact.concat(numPrefix,titleHit).slice(0,limit||10);
+}
+var sortedTitles=new Array(titleHit.length);
+for(var st=0;st<titleHit.length;st++)sortedTitles[st]=titleHit[st].entry;
+return exact.concat(numPrefix,sortedTitles).slice(0,limit||10);
 }
 function renderHymnSearchResults(){
 var box=els.hymnSection?els.hymnSection.querySelector('[data-od="hymn-search-results"]'):null;
@@ -9443,8 +11264,16 @@ var maxPhraseCache=IS_COMPACT_DEVICE?48:120;
 if(hmPhraseSvgCache.size>=maxPhraseCache){
 hmPhraseSvgCache.delete(hmPhraseSvgCache.keys().next().value);
 }
-hmPhraseSvgCache.set(compiled.cacheKey,svgStr);
+setHmPhraseSvgCache(compiled.cacheKey,svgStr);
 return svgStr;
+}
+var HM_MAX_PHRASE_SVG_CACHE=64;
+function setHmPhraseSvgCache(key,val){
+if(!hmPhraseSvgCache.has(key)&&hmPhraseSvgCache.size>=HM_MAX_PHRASE_SVG_CACHE){
+var oldestKey=hmPhraseSvgCache.keys().next().value;
+if(oldestKey!==undefined)hmPhraseSvgCache.delete(oldestKey);
+}
+hmPhraseSvgCache.set(key,val);
 }
 var hmPrewarmGen=0;
 function prewarmHmStanzaPhrases(hymnDef,hymnKey,stanzaIdx,transposeSemis){
@@ -9460,7 +11289,11 @@ var pos=0;
 var hasRIC=typeof window!=='undefined'&&typeof window.requestIdleCallback==='function';
 var sched=hasRIC?function(cb,opts){window.requestIdleCallback(cb,opts);}:function(cb){setTimeout(cb,110);};
 function step(){
-if(myGen!==hmPrewarmGen||!state.hymnOpen||pos>=idxs.length||!verovioState.tk)return;
+if(myGen!==hmPrewarmGen||!state.hymnOpen||!verovioState.tk){
+hmPrewarmedStanzas.delete(sKey);
+return;
+}
+if(pos>=idxs.length)return;
 if(isHmPlaying()||isAnyScorePlaying()){
 setTimeout(step,350);
 return;
@@ -10351,8 +12184,11 @@ var rh=0;
 while(rh<hm.length&&hm[rh].seqPulse<=hmState.cursorPulse + 0.01)rh++;
 hmState.nextHarmPtr=rh;
 }
+if(hmState.fadeTimer){clearTimeout(hmState.fadeTimer);hmState.fadeTimer=null;}
+if(hmState.cueTimer&&quickDamp){clearTimeout(hmState.cueTimer);hmState.cueTimer=null;}
 if(quickDamp){
 if(audio)audio.dampPianoQuickly();
+if(hmEls.holdBtn)hmEls.holdBtn.classList.remove('is-fading');
 if(hmEls.orbCaption)hmEls.orbCaption.textContent='Mantener \u00b7 Espacio \u00b7 o \u25b6';
 positionHmBouncingBall(hmState.cursorPulse,hmState.nextNotePtr,false);
 drawHmRibbonNow(false);
@@ -10362,7 +12198,10 @@ if(wasPlaying){
 if(audio)audio.releasePianoNaturally();
 if(hmEls.holdBtn){
 hmEls.holdBtn.classList.add('is-fading');
-setTimeout(function(){if(hmEls.holdBtn)hmEls.holdBtn.classList.remove('is-fading');},1050);
+hmState.fadeTimer=setTimeout(function(){
+hmState.fadeTimer=null;
+if(hmEls.holdBtn)hmEls.holdBtn.classList.remove('is-fading');
+},1050);
 }
 if(wasHolding&&hmState.compiled&&hmState.nextNotePtr>=hmState.compiled.notes.length&&!hmState.loopPhrase){
 positionHmBouncingBall(hmState.cursorPulse,hmState.nextNotePtr,false);
@@ -10395,12 +12234,13 @@ function refreshHmMicList(){
 var coach=getHmCoach();
 if(!coach||!hmEls.micSel)return;
 coach.listMicDevices().then(function(devs){
-if(!devs.length){hmEls.micSel.hidden=true;return;}
+if(!hmEls.micSel)return;
+if(!devs||!devs.length){hmEls.micSel.hidden=true;return;}
 hmEls.micSel.hidden=false;
 hmEls.micSel.innerHTML=devs.map(function(d,i){
 return '<option value="' + escapeHtml(d.deviceId)+ '">' + escapeHtml(d.label||('Micr\u00f3fono ' +(i + 1)))+ '</option>';
 }).join('');
-});
+}).catch(function(){});
 }
 function ensureHmMicOptIn(){
 var coach=getHmCoach();
@@ -10419,12 +12259,14 @@ function measureHmRangeEdge(isHigh){
 var coach=getHmCoach();
 stopHmRangeCapture();
 ensureHmMicOptIn().then(function(){
+if(els.hmRangeModal&&els.hmRangeModal.hidden)return;
 var samples=[];
 var endAt=Date.now()+ 2200;
 if(hmEls.rangeReadout)hmEls.rangeReadout.textContent=isHigh?'Canta una nota AGUDA c\u00f3moda\u2026':'Canta una nota GRAVE c\u00f3moda\u2026';
 hmRangePoll=setInterval(function(){
+if(els.hmRangeModal&&els.hmRangeModal.hidden){stopHmRangeCapture();return;}
 var s=coach?coach.sampleCurrentPitch():null;
-if(s&&Number.isFinite(s.midi))samples.push(Math.round(s.midi));
+if(s&&isFinite(s.midi))samples.push(Math.round(s.midi));
 if(Date.now()>=endAt){
 stopHmRangeCapture();
 if(!samples.length){
@@ -10603,11 +12445,16 @@ var headerBtnHtml=
 if(!isOpen){
 hmPrewarmGen++;
 if(isHmPlaying()||hmState.isCountingIn||hmState.isLoadingSamples)stopHmPlayback(true);
+var hFastKey=activeNum + '|' +(isCustom?'1':'0')+ '|' + titleText + '|' + headerReasons;
+if(renderKeys.hymnCollapsed!==hFastKey){
+renderKeys.hymnCollapsed=hFastKey;
 els.hymnSection.innerHTML=headerBtnHtml + '<div class="od-hymn-body"></div>';
+}
 hmState.hymnInView=false;
 syncAllDocksVisibility();
 return;
 }
+renderKeys.hymnCollapsed=null;
 var k=String(activeNum);
 var h=state.karaokeHymns[k]||null;
 if(!h){
@@ -10759,15 +12606,25 @@ function renderSettingsDrawer(){
 if(!els.settingsDrawer)return;
 els.settingsDrawer.hidden=!state.settingsOpen;
 if(!state.settingsOpen){
+if(renderKeys.settingsDrawer!=='closed'){
+renderKeys.settingsDrawer='closed';
 els.settingsDrawer.innerHTML='';
+}
 return;
 }
+var pctScale=Math.round(state.fontScale*100);
+var allExpanded=Boolean(state.psalmOpen&&state.readingsOpen[0]&&state.readingsOpen[1]&&state.hymnOpen);
+var sdKey=[
+'open',state.surface,pctScale,state.translation,
+state.soloMode?'1':'0',state.autoOpenPsalm?'1':'0',
+state.autoOpenReadings?'1':'0',allExpanded?'1':'0'
+].join('|');
+if(renderKeys.settingsDrawer===sdKey)return;
+renderKeys.settingsDrawer=sdKey;
 var selOpts=Object.keys(TRANSLATIONS).map(function(k){
 var t=TRANSLATIONS[k];
 return '<option value="' + escapeHtml(t.id)+ '"' +(t.id===state.translation?' selected':'')+ '>' + escapeHtml(t.label||(t.short + ' \u2014 ' + t.name))+ '</option>';
 }).join('');
-var pctScale=Math.round(state.fontScale*100);
-var allExpanded=Boolean(state.psalmOpen&&state.readingsOpen[0]&&state.readingsOpen[1]&&state.hymnOpen);
 els.settingsDrawer.innerHTML=
 '<div class="od-settings-head">' +
 '<span class="od-settings-title">Ajustes de Oraci\u00f3n Diaria</span>' +
@@ -10819,10 +12676,21 @@ els.settingsDrawer.innerHTML=
 function renderDailySummary(lectResult,psalmInfo){
 if(!els.dailySummary)return;
 var appointedRef=state.office==='evening'?psalmInfo.all.v[state.vespersPick]:psalmInfo.primary;
+var entry=(lectResult&&lectResult.entry)||null;
+var allExpanded=Boolean(state.psalmOpen&&state.readingsOpen[0]&&state.readingsOpen[1]&&state.hymnOpen);
+var sumKey=[
+appointedRef,
+entry?(entry.r1||''):'',
+entry?(entry.r2||''):'',
+(entry&&entry.opt&&entry.opt.length)?entry.opt.join(';'):'',
+hymnUi.activeNum||'',
+allExpanded?'1':'0'
+].join('|');
+if(renderKeys.dailySummary===sumKey)return;
+renderKeys.dailySummary=sumKey;
 var chips=['<span class="od-summary-title">Hoy:</span>'];
 chips.push('<button type="button" class="od-summary-chip" data-od-jump="psalm">Salmo ' + escapeHtml(appointedRef)+ '</button>');
-if(lectResult&&lectResult.entry){
-var entry=lectResult.entry;
+if(entry){
 if(entry.r1)chips.push('<button type="button" class="od-summary-chip" data-od-jump="reading-0">' + escapeHtml(entry.r1)+ '</button>');
 if(entry.r2)chips.push('<button type="button" class="od-summary-chip" data-od-jump="reading-1">' + escapeHtml(entry.r2)+ '</button>');
 if(entry.opt&&entry.opt.length){
@@ -10832,7 +12700,6 @@ chips.push('<button type="button" class="od-summary-chip is-opt" data-od-jump="r
 if(hymnUi.activeNum){
 chips.push('<button type="button" class="od-summary-chip" data-od-jump="hymn">Himno ' + escapeHtml(String(hymnUi.activeNum))+ '</button>');
 }
-var allExpanded=Boolean(state.psalmOpen&&state.readingsOpen[0]&&state.readingsOpen[1]&&state.hymnOpen);
 els.dailySummary.innerHTML=
 '<div class="od-summary-chips">' + chips.join('')+ '</div>' +
 '<div class="od-daily-tools">' +
@@ -10870,6 +12737,27 @@ var catEntry=(catData&&Array.isArray(catData.days)&&catData.days.length)
 :null;
 var catDone=state.catCompletedDays.indexOf(catEntry?catEntry.d:catDayNum)!==-1;
 var catDoneCount=state.catCompletedDays.length;
+var concPlanData=(useEn&&state.concordPlanEn&&Array.isArray(state.concordPlanEn.days)&&state.concordPlanEn.days.length)
+?state.concordPlanEn
+:state.concordPlan;
+var concIsEn=Boolean(useEn&&concPlanData===state.concordPlanEn);
+var concBaseDay=state.concPaceMode==='pace'?state.concPaceDay:getConcordDayOfYear(state.date);
+var concDayNum=state.concordDayOverride||concBaseDay;
+var concMeta=(concPlanData&&Array.isArray(concPlanData.days)&&concPlanData.days.length)
+?(concPlanData.days[concDayNum - 1]||concPlanData.days[0])
+:null;
+var concDone=state.concCompletedDays.indexOf(concDayNum)!==-1;
+var concDoneCount=state.concCompletedDays.length;
+var devKey=[
+useEn?'1':'0',
+state.catechismOpen?'1':'0',catIsEn?'1':'0',catEntry?catEntry.d:catDayNum,
+catDone?'1':'0',catDoneCount,state.catPaceMode,state.catechismDayOverride||'',
+state.concordOpen?'1':'0',concIsEn?'1':'0',concDayNum,concMeta?'1':'0',
+concDone?'1':'0',concDoneCount,state.concPaceMode,state.concordDayOverride||'',
+(state.concordOpen&&((concIsEn?state.concordDaysCacheEn[concDayNum]:state.concordDaysCache[concDayNum])))?'1':'0'
+].join('|');
+if(renderKeys.devotional===devKey)return;
+renderKeys.devotional=devKey;
 var catRefText=catEntry
 ?(catEntry.p + ': ' + catEntry.t)
 :(useEn?('Small Catechism \u00b7 Day ' + catDayNum):('Catecismo Menor \u00b7 D\u00eda ' + catDayNum));
@@ -10911,19 +12799,8 @@ parts.push(
 '<div class="od-opt-read-body">' + catBodyHtml + '</div>' +
 '</article>'
 );
-var concPlanData=(useEn&&state.concordPlanEn&&Array.isArray(state.concordPlanEn.days)&&state.concordPlanEn.days.length)
-?state.concordPlanEn
-:state.concordPlan;
-var concIsEn=Boolean(useEn&&concPlanData===state.concordPlanEn);
-var concBaseDay=state.concPaceMode==='pace'?state.concPaceDay:getConcordDayOfYear(state.date);
-var concDayNum=state.concordDayOverride||concBaseDay;
-var concMeta=(concPlanData&&Array.isArray(concPlanData.days)&&concPlanData.days.length)
-?(concPlanData.days[concDayNum - 1]||concPlanData.days[0])
-:null;
 var concDoc=concMeta?((concPlanData.docs&&concPlanData.docs[concMeta[0]])||(concIsEn?'Book of Concord':'Libro de Concordia')):(useEn?'Book of Concord':'Libro de Concordia');
 var concTitle=concMeta?(concMeta[1]||''):(useEn?('Day ' + concDayNum):('D\u00eda ' + concDayNum));
-var concDone=state.concCompletedDays.indexOf(concDayNum)!==-1;
-var concDoneCount=state.concCompletedDays.length;
 var concBodyHtml='';
 if(state.concordOpen&&concMeta){
 var concUrl=(concPlanData.base||'https://bookofconcord.cph.org')+(concMeta[2]||(concIsEn?'/en':'/es'));
@@ -11027,17 +12904,25 @@ function renderCommemorationSection(){
 if(!els.commemSection)return;
 var item=resolveTodayCommemoration(state.date,state.churchYear);
 if(!item){
+if(renderKeys.commemSection!=='none'){
+renderKeys.commemSection='none';
 els.commemSection.hidden=true;
 els.commemSection.innerHTML='';
 els.commemSection.classList.remove('is-open');
+}
 return;
 }
+var cmKey=item.id + '|' +(state.commemOpen?'1':'0');
+if(renderKeys.commemSection===cmKey)return;
+renderKeys.commemSection=cmKey;
 els.commemSection.hidden=false;
 els.commemSection.classList.toggle('is-open',Boolean(state.commemOpen));
 var kicker=item.k==='c'?'Conmemoraci\u00f3n del d\u00eda':'Fiesta del d\u00eda';
-var bioHtml=item.b.map(function(para){
+var bioHtml=state.commemOpen
+?item.b.map(function(para){
 return '<p class="od-commem-bio-p">' + escapeHtml(para)+ '</p>';
-}).join('');
+}).join('')
+:'';
 els.commemSection.innerHTML=
 '<button type="button" class="od-fold-btn od-commem-toggle" data-od-act="toggle-commem" aria-expanded="' +(state.commemOpen?'true':'false')+ '">' +
 '<span class="od-fold-title-col">' +
@@ -11194,13 +13079,25 @@ var officeBtns=root.querySelectorAll('[data-od-office]');
 for(var i=0;i<officeBtns.length;i++){
 officeBtns[i].classList.toggle('is-active',officeBtns[i].getAttribute('data-od-office')===state.office);
 }
+var ltKey=state.office;
+if(renderKeys.liturgyTop!==ltKey){
+renderKeys.liturgyTop=ltKey;
 els.liturgyTop.innerHTML=renderOpeningLiturgy(state.office);
+}
+var lbKey=state.office + '|' + state.date.getDay();
+if(renderKeys.liturgyBottom!==lbKey){
+renderKeys.liturgyBottom=lbKey;
 els.liturgyBottom.innerHTML=renderClosingLiturgy(state.office,state.date);
+}
 renderPersonalPrayersSection();
 renderReadingsSection(lect);
 renderDevotionalReadings();
 renderHymnSection();
 await renderPsalmSection(psalmInfo);
+}
+if(alreadyBound&&typeof root.__odRetryBoot==='function'){
+root.__odRetryBoot();
+return;
 }
 var wheelDrag={active:false,pointerId:null,svg:null,prevAng:0,velDegPerMs:0,lastTs:0};
 function getWheelPointerAngleDeg(svgEl,clientX,clientY){
@@ -11472,9 +13369,6 @@ if(hmEls.orbCaption)hmEls.orbCaption.textContent='Pausado \u00b7 Pulsa \u25b6 pa
 }
 window.addEventListener('blur',releasePhysicalHoldsOnly);
 window.addEventListener('pagehide',releaseAllActiveHolds);
-document.addEventListener('visibilitychange',function(){
-if(document.hidden)releaseAllActiveHolds();
-});
 function isTextInputTarget(el){
 if(!el)return false;
 if(el.isContentEditable)return true;
@@ -11693,6 +13587,7 @@ var slAct=slActBtn.getAttribute('data-sl-act');
 if(slAct==='close-picker'){
 closePsalmPicker();
 }else if(slAct==='clear-search'){
+clearDebouncedSearch('picker');
 state.pickerQuery='';
 var pSearch=els.pickerLayer&&els.pickerLayer.querySelector('[data-od="picker-search"]');
 if(pSearch){
@@ -11906,6 +13801,9 @@ var targetDeg=Number(cySeasonBtn.getAttribute('data-od-cy-deg'))||0;
 if(!state.churchYearOpen){
 state.churchYearOpen=true;
 renderChurchYear(true);
+if(!state.churchYearDetailsLoaded){
+ensureChurchYearDetailsLoaded().then(function(){if(state.churchYearOpen)renderChurchYear(true);});
+}
 }
 animateWheelTo(-targetDeg,360);
 return;
@@ -11992,6 +13890,7 @@ renderPersonalPrayersSection();
 showToast('Petici\u00f3n guardada');
 }
 }else if(pAct==='clear-search'){
+clearDebouncedSearch('prayer');
 state.prayerSearch='';
 var pBox2=getPersonalPrayersContainer();
 var pIn2=pBox2&&pBox2.querySelector('[data-od="prayer-search"]');
@@ -12060,6 +13959,7 @@ stopHmPlayback(true);
 persistPrefs();
 renderHymnSection();
 }else if(hAct==='clear-hymn-search'){
+clearDebouncedSearch('hymn');
 state.hymnSearch='';
 var hsIn=els.hymnSection.querySelector('[data-od="hymn-search"]');
 if(hsIn){
@@ -12129,12 +14029,18 @@ animateWheelTo(cyUi.wheelRotDeg - 22,260);
 if(!state.churchYearOpen){
 state.churchYearOpen=true;
 renderChurchYear(false);
+if(!state.churchYearDetailsLoaded){
+ensureChurchYearDetailsLoaded().then(function(){if(state.churchYearOpen)renderChurchYear(true);});
+}
 }else{
 animateWheelTo(-cyUi.todayAngleDeg,340);
 }
 }else if(cyAct==='toggle-open'){
 state.churchYearOpen=!state.churchYearOpen;
 renderChurchYear(false);
+if(state.churchYearOpen&&!state.churchYearDetailsLoaded){
+ensureChurchYearDetailsLoaded().then(function(){if(state.churchYearOpen)renderChurchYear(true);});
+}
 }else if(cyAct==='close-insp'){
 cyUi.selectedUid=null;
 renderChurchYear(true);
@@ -12383,7 +14289,7 @@ return;
 var optBtn=closestEl(target,'[data-od-opt-ref]');
 if(optBtn){
 var optRef=optBtn.getAttribute('data-od-opt-ref');
-var optDomId='od-opt-body-' + Date.now();
+var optDomId=nextDomId('od-opt-body-');
 var card=document.createElement('article');
 card.className='od-reading-card is-open';
 card.innerHTML=
@@ -12415,6 +14321,13 @@ warmupPianoOnce();
 state.activeDockFocus='psalm';
 chantState.dockMinimized=false;
 if(pCtrl&&typeof pCtrl.unlockAudio==='function')pCtrl.unlockAudio();
+if(!state.calendarExtrasLoaded){
+ensureCalendarExtrasLoaded().then(function(){
+if(state.psalmOpen&&state.calendar){
+renderPsalmSection(resolveDailyPsalms(state.date,state.office,state.calendar));
+}
+});
+}
 }else{
 if(pCtrl)pCtrl.stopScore();
 stopAntiphonHold(true);
@@ -12433,7 +14346,9 @@ scrollLineIntoComfortZone(focusEl,true);
 }else if(act==='open-picker'){
 state.pickerOpen=true;
 if(!state.psalterIndex){
-ensurePsalterAndMusicLoaded().then(function(){
+ensureCalendarExtrasLoaded()
+.then(function(){return ensurePsalterAndMusicLoaded();})
+.then(function(){
 if(state.pickerOpen){
 renderPsalmPicker();
 var pIn0=els.pickerLayer&&els.pickerLayer.querySelector('[data-od="picker-search"]');
@@ -12465,6 +14380,16 @@ if(state.hymnOpen){
 warmupPianoOnce();
 state.activeDockFocus='hymn';
 hmState.dockMinimized=false;
+if(!state.calendarExtrasLoaded){
+ensureCalendarExtrasLoaded().then(function(){
+if(state.calendar&&state.hymnOpen){
+var hLect=resolveDailyLectionary(state.date,state.calendar);
+var hPs=resolveDailyPsalms(state.date,state.office,state.calendar);
+computeDailyHymns(hLect,hPs);
+renderHymnSection();
+}
+});
+}
 }else{
 stopHmPlayback(true);
 }
@@ -12554,9 +14479,19 @@ renderSettingsDrawer();
 }else if(act==='toggle-commem'){
 state.commemOpen=!state.commemOpen;
 renderCommemorationSection();
+if(state.commemOpen&&!state.churchYearDetailsLoaded&&state.churchYear){
+ensureChurchYearDetailsLoaded().then(function(){
+if(state.commemOpen)renderCommemorationSection();
+});
+}
 }else if(act==='toggle-commem-prayer'){
 state.commemPrayerOpen=!state.commemPrayerOpen;
 renderPersonalPrayersSection();
+if(state.commemPrayerOpen&&!state.churchYearDetailsLoaded&&state.churchYear){
+ensureChurchYearDetailsLoaded().then(function(){
+if(state.commemPrayerOpen)renderPersonalPrayersSection();
+});
+}
 }else if(act==='expand-office'){
 var isAllOpen=Boolean(state.psalmOpen&&state.hymnOpen&&state.readingsOpen[0]&&state.readingsOpen[1]);
 var nextOpen=!isAllOpen;
@@ -12699,21 +14634,29 @@ var target=ev.target;
 var attr=target&&typeof target.getAttribute==='function'?target.getAttribute('data-od'):null;
 if(attr==='picker-search'){
 state.pickerQuery=target.value||'';
-renderPsalmPickerBody();
+scheduleDebouncedSearch('picker',renderPsalmPickerBody,45);
 }else if(attr==='hymn-search'){
 state.hymnSearch=target.value||'';
 var clearBtn=els.hymnSection&&els.hymnSection.querySelector('[data-od-hymn="clear-hymn-search"]');
 if(clearBtn)clearBtn.hidden=!state.hymnSearch;
-renderHymnSearchResults();
+if(state.hymnSearch&&!state.calendarExtrasLoaded){
+ensureCalendarExtrasLoaded().then(function(){
+if(state.hymnSearch)renderHymnSearchResults();
+});
+}else{
+scheduleDebouncedSearch('hymn',renderHymnSearchResults,45);
+}
 }else if(attr==='prayer-search'){
 state.prayerSearch=target.value||'';
-renderPrayerPickerList();
+scheduleDebouncedSearch('prayer',renderPrayerPickerList,45);
 }
 });
 root.addEventListener('keydown',function(ev){
 var target=ev.target;
 var attr=target&&typeof target.getAttribute==='function'?target.getAttribute('data-od'):null;
 if(ev.key==='Enter'&&attr==='hymn-search'){
+clearDebouncedSearch('hymn');
+renderHymnSearchResults();
 var firstHymn=els.hymnSection&&els.hymnSection.querySelector('[data-od="hymn-search-results"] [data-od-hymn-pick]');
 if(firstHymn){
 ev.preventDefault();
@@ -12722,6 +14665,8 @@ firstHymn.click();
 return;
 }
 if(ev.key==='Enter'&&attr==='picker-search'){
+clearDebouncedSearch('picker');
+renderPsalmPickerBody();
 var firstPick=els.pickerLayer&&els.pickerLayer.querySelector('[data-sl-pick]');
 if(firstPick){
 ev.preventDefault();
@@ -12852,16 +14797,67 @@ applyExternalAdventColor(readExternalAdventColor());
 }
 });
 }
-try{
-await loadCoreData();
+function runInitialBoot(){
+return loadCoreData().then(function(){
 syncAdventColorMaps(readExternalAdventColor());
 root.setAttribute('data-lsb-advent-blue',activeAdventColor==='blue'?'true':'false');
-await renderAll();
+return renderAll();
+}).then(function(){
 scheduleIdleHydration();
 setTimeout(prefetchTodayReadings,750);
-}catch(err){
+}).catch(function(err){
+root.removeAttribute('data-od-init');
 root.innerHTML='<div class="od-error-box"><p>Error al inicializar Oraci\u00f3n Diaria: ' + escapeHtml(err&&err.message?err.message:err)+ '</p><button type="button" class="od-pill-btn" data-od-boot="retry">Reintentar</button></div>';
+});
 }
+root.__odRetryBoot=function(){
+if(!els.dailySummary||!root.contains(els.dailySummary)){
+root.innerHTML=
+'<section class="od-cy-card" data-od="church-year" aria-label="L\u00ednea de tiempo del A\u00f1o Lit\u00fargico"></section>' +
+'<div class="od-settings-drawer" data-od="settings-drawer" hidden></div>' +
+'<section class="od-commem-card" data-od="commemoration-section" aria-label="Conmemoraci\u00f3n del d\u00eda" hidden></section>' +
+'<header class="od-header">' +
+'<div class="od-daily-summary" data-od="daily-summary" aria-label="Resumen de lecturas del d\u00eda"></div>' +
+'</header>' +
+'<div data-od="liturgy-top"></div>' +
+'<section class="od-psalm-card" data-od="psalm-section" aria-label="Salmo del d\u00eda"></section>' +
+'<section class="od-readings-section" data-od="readings-section" aria-label="Lecturas"></section>' +
+'<section class="od-devotional-readings" data-od="devotional-readings" aria-label="Lecturas devocionales opcionales"></section>' +
+'<section class="od-hymn-card" data-od="hymn-section" aria-label="Himno del d\u00eda"></section>' +
+'<div data-od="liturgy-bottom"></div>' +
+'<footer class="od-footer-meta">Orden de Oraci\u00f3n Diaria, Leccionario Diario y Salterio del <i>Himnario Luterano</i> \u00b7 Texto b\u00edblico <span data-od="footer-trans"></span><span data-od="footer-links"></span></footer>' +
+'<div class="od-chant-dock" data-od="chant-dock" aria-live="polite"></div>' +
+'<aside class="od-hymn-dock" data-od="hymn-dock" aria-label="Reproductor de Himno del D\u00eda"></aside>' +
+'<div class="sl-picker-layer" data-od="picker-layer" hidden></div>' +
+'<div class="hm-modal-backdrop" data-od="hm-range-modal" hidden></div>' +
+'<div class="od-toast" data-od="toast" role="status" aria-live="polite" hidden></div>' +
+'<div class="od-sr-only" data-od="live-announcer" aria-live="polite"></div>';
+els.dailySummary=root.querySelector('[data-od="daily-summary"]');
+els.churchYear=root.querySelector('[data-od="church-year"]');
+els.settingsDrawer=root.querySelector('[data-od="settings-drawer"]');
+els.commemSection=root.querySelector('[data-od="commemoration-section"]');
+els.footerTrans=root.querySelector('[data-od="footer-trans"]');
+els.footerLinks=root.querySelector('[data-od="footer-links"]');
+els.liturgyTop=root.querySelector('[data-od="liturgy-top"]');
+els.psalmSection=root.querySelector('[data-od="psalm-section"]');
+els.readingsSec=root.querySelector('[data-od="readings-section"]');
+els.devotionalReadings=root.querySelector('[data-od="devotional-readings"]');
+els.hymnSection=root.querySelector('[data-od="hymn-section"]');
+els.liturgyBottom=root.querySelector('[data-od="liturgy-bottom"]');
+els.chantDock=root.querySelector('[data-od="chant-dock"]');
+els.hymnDock=root.querySelector('[data-od="hymn-dock"]');
+els.pickerLayer=root.querySelector('[data-od="picker-layer"]');
+els.hmRangeModal=root.querySelector('[data-od="hm-range-modal"]');
+els.toast=root.querySelector('[data-od="toast"]');
+els.liveAnnouncer=root.querySelector('[data-od="live-announcer"]');
+hmState.dockBuilt=false;
+Object.keys(renderKeys).forEach(function(rk){renderKeys[rk]=null;});
+updateFooterTrans();
+}
+return runInitialBoot();
+};
+root.setAttribute('data-od-bound','1');
+await runInitialBoot();
 }
 function boot(){
 var root=document.getElementById('oracion-diaria-app');

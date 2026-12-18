@@ -1,17 +1,17 @@
-const CACHE_NAME = 'od-hl-5f953c93';
+const CACHE_NAME = 'od-hl-b3964c5f';
 const SAMPLE_CACHE = 'lsb-piano-samples-v1';
 const SHELL_URLS = [
   './',
   './index.html',
   './oracion-diaria.css',
-  './oracion-diaria.css?v=5f953c93',
+  './oracion-diaria.css?v=b3964c5f',
   './oracion-diaria.js',
-  './oracion-diaria.js?v=5f953c93',
+  './oracion-diaria.js?v=b3964c5f',
   './manifest.webmanifest',
   './apple-touch-icon.png',
   './icon.svg',
-  './data/daily-calendar.json',
-  './data/church-year-lectionary.json',
+  './data/daily-calendar-core.json',
+  './data/church-year-core.json',
   './data/psalms-index.json'
 ];
 function putSafe(cacheName, req, res) {
